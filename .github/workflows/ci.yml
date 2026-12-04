@@ -83,6 +83,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           components: rustfmt
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
+        with:
+          workspaces: . -> target
       - name: Install GitHub CLI
         run: command -v gh >/dev/null || (sudo apt-get update && sudo apt-get install -y gh)
       - run: cargo install --path . --force
@@ -157,6 +160,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           targets: ${{ matrix.target }}
+      - uses: ignition-is-go/pulse-actions/actions/cleanup-rust-targets@9a22a3c3987bfa13c1619f6bc3ff14de893e35e8
+        with:
+          workspaces: . -> target
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package release binary
