@@ -114,7 +114,7 @@ Use `--ordered` to print the actual execution order instead of the tree view:
 cargo flux plan build --ordered --root /path/to/repo
 ```
 
-Use `--stamp-args` to turn the unique Cargo and JavaScript packages in a task
+Use `--stamp-args` to turn the unique Cargo, JavaScript and CMake packages in a task
 plan into repeatable `--package=NAME` arguments:
 
 ```bash
@@ -554,7 +554,7 @@ cargo flux version --channel beta  # override channel
 
 ### `stamp [version]`
 
-Writes a version string into selected Cargo and JavaScript workspace manifests.
+Writes a version string into selected Cargo, JavaScript and CMake workspace manifests.
 
 - If a version argument is provided, stamps that literal string.
 - If omitted, calculates the next version the same way as `version`.
@@ -565,6 +565,12 @@ Writes a version string into selected Cargo and JavaScript workspace manifests.
 Flux updates dependency requirements only when the dependency target is also
 selected. In particular, an app may be stamped while a path/workspace dependency
 on an intentionally unversioned `0.0.0` package remains unchanged.
+
+For a CMake package, Flux rewrites only the `VERSION` argument of the first
+`project()` command and leaves the rest of `CMakeLists.txt` unchanged. CMake
+accepts only numeric versions there, so a prerelease or build suffix is dropped:
+`1.2.3-beta.1` is written as `1.2.3`. A `project()` without a literal `VERSION`
+is skipped. uv packages are never stamped.
 
 Prints each modified file path to stderr and the stamped version to stdout.
 
@@ -722,6 +728,28 @@ Flux reads the root `pyproject.toml` and uses:
 
 Only listed workspace members are discovered.
 
+### CMake
+
+CMake has no workspace manifest. Flux walks the repository and treats each
+`CMakeLists.txt` that contains a `project()` command as a package:
+
+- The package name is the first argument of the first `project()` command.
+- The package version is the argument after its `VERSION` keyword, if any.
+- A `CMakeLists.txt` without `project()` belongs to an enclosing project through
+  `add_subdirectory()` and is not a package.
+- Tasks run in the directory that contains the `CMakeLists.txt`.
+
+The walk skips the ignored directories below, directories named `build` or
+`_deps`, and any directory that contains `CMakeCache.txt`, so configured build
+trees and fetched dependencies are not discovered.
+
+CMake packages have no internal dependencies and no manifest metadata for task
+opt-in. A CMake package receives a task in one of two ways:
+
+- `autoapply = "all"` seeds it when no package explicitly opts into the task.
+- `autoapply = "inherit"` passes it along a bridge from another package, such
+  as `bridges = ["cmake:hyprcolumns"]` in a `Cargo.toml`.
+
 ### Ignored directories during expansion
 
 When expanding workspace globs, Flux ignores common generated and vendored directories:
@@ -840,6 +868,7 @@ Each task can define commands for:
 - `yarn`
 - `bun`
 - `uv`
+- `cmake`
 
 `default` is a shared fallback command for tasks that are the same across ecosystems.
 
@@ -1205,6 +1234,7 @@ Bridge targets can be written as:
 - `cargo:<name>`
 - `js:<name>`
 - `uv:<name>`
+- `cmake:<name>`
 
 Examples:
 

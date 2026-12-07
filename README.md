@@ -1,14 +1,14 @@
 # cargo-flux
 
-Plan and run tasks across Cargo, JavaScript and uv/Python workspaces from one
-`flux.toml`. Flux coordinates package order and cross-language dependencies;
-Cargo, your JavaScript package manager and uv still do the builds.
+Plan and run tasks across Cargo, JavaScript, uv/Python and CMake projects from
+one `flux.toml`. Flux coordinates package order and cross-language dependencies;
+Cargo, your JavaScript package manager, uv and CMake still do the builds.
 
 - **Inspect:** discover packages and preview task order.
 - **Run:** execute package tasks and commands that run once at the repo root.
 - **Scope:** select a product or run only work affected by committed changes.
 - **Reuse:** restore intermediate files, save build snapshots and transfer artifacts.
-- **Release:** calculate versions and stamp Cargo and JavaScript manifests.
+- **Release:** calculate versions and stamp Cargo, JavaScript and CMake manifests.
 
 [Quick start](#quick-start) · [Task order](#control-task-order) ·
 [Changed packages](#run-only-changed-work) · [Caching](#reuse-intermediate-files) ·
@@ -35,8 +35,9 @@ or add `--root /path/to/repo`.
 ## Quick start
 
 Start in an existing native workspace. Flux discovers members declared in
-`Cargo.toml`, `package.json` / `pnpm-workspace.yaml`, and `pyproject.toml`; it does
-not scan arbitrary directories for projects. Install each project's native tools
+`Cargo.toml`, `package.json` / `pnpm-workspace.yaml`, and `pyproject.toml`. CMake
+has no workspace manifest, so Flux finds each `CMakeLists.txt` that declares
+`project()`; see [CMake discovery](docs/reference.md#cmake). Install each project's native tools
 and dependencies first.
 
 Create **`flux.toml`** at the workspace root:
@@ -433,7 +434,7 @@ prerelease = true
 ```sh
 cargo flux version                 # Calculate without changing files
 cargo flux version --channel rc
-cargo flux stamp 1.2.3              # Write Cargo and JavaScript versions
+cargo flux stamp 1.2.3              # Write Cargo, JavaScript and CMake versions
 cargo flux stamp 1.2.3 --package api
 ```
 
