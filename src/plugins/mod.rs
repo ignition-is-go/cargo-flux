@@ -1,4 +1,5 @@
 mod cargo;
+mod cmake;
 mod npm;
 mod uv;
 
@@ -10,6 +11,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) use cargo::CargoPlugin;
+pub(crate) use cmake::CmakePlugin;
+pub(crate) use cmake::{CmakeProject, cmake_version};
 pub(crate) use npm::PackageJsonPlugin;
 pub(crate) use uv::UvPlugin;
 
@@ -52,6 +55,7 @@ pub(crate) fn default_plugins() -> Vec<Box<dyn ManifestPlugin>> {
         Box::new(CargoPlugin),
         Box::new(PackageJsonPlugin),
         Box::new(UvPlugin),
+        Box::new(CmakePlugin),
     ]
 }
 
@@ -300,7 +304,7 @@ fn expand_patterns(root: &Path, patterns: &[String]) -> Result<BTreeSet<PathBuf>
     Ok(matches)
 }
 
-fn is_ignored_path(path: &Path) -> bool {
+pub(crate) fn is_ignored_path(path: &Path) -> bool {
     path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|part| {
             matches!(part, ".git" | "target" | "node_modules" | ".venv" | "dist")

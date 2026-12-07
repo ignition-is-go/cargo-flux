@@ -1,6 +1,7 @@
 //! Version stamping for workspace manifests
 
 use crate::manifest::{Ecosystem, Package};
+use crate::plugins::{CmakeProject, cmake_version};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -41,7 +42,7 @@ pub struct StampOptions {
     pub exclude_versions: Vec<String>,
 }
 
-/// Stamp every discovered Cargo and JavaScript package.
+/// Stamp every discovered Cargo, JavaScript, and CMake package.
 #[cfg(test)]
 pub fn stamp_all(root: &Path, packages: &[Package], version: &str) -> Result<Vec<String>> {
     stamp_selected(root, packages, version, &StampOptions::default())
@@ -147,6 +148,7 @@ pub fn stamp_selected(
             Ecosystem::Js => {
                 stamp_package_json(&package.manifest_path, version, &selected_js_names)?
             }
+            Ecosystem::Cmake => stamp_cmake_lists(&package.manifest_path, version)?,
             Ecosystem::Uv => false,
         };
         if was_modified {
@@ -192,8 +194,27 @@ fn package_version(package: &Package, workspace_version: Option<&str>) -> Result
                 .and_then(|v| v.as_str())
                 .map(str::to_owned))
         }
+        Ecosystem::Cmake => Ok(CmakeProject::parse(&content)
+            .and_then(|project| project.version(&content).map(str::to_owned))),
         Ecosystem::Uv => Ok(None),
     }
+}
+
+/// Rewrites the literal VERSION argument of the first `project()` command,
+/// leaving every other byte untouched. A project without VERSION is skipped.
+fn stamp_cmake_lists(path: &Path, version: &str) -> Result<bool> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let Some(span) = CmakeProject::parse(&content).and_then(|project| project.version_span) else {
+        return Ok(false);
+    };
+    let mut stamped = content.clone();
+    stamped.replace_range(span, cmake_version(version));
+    if stamped == content {
+        return Ok(false);
+    }
+    std::fs::write(path, stamped).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(true)
 }
 
 fn cargo_workspace_version(path: &Path) -> Result<Option<String>> {
@@ -783,6 +804,69 @@ version = "0.1.0"
 
         let content = fs::read_to_string(root.join("pyproject.toml")).unwrap();
         assert!(content.contains("version = \"0.1.0\""));
+    }
+
+    fn cmake_package(root: &Path) -> Package {
+        Package {
+            id: PackageId::new(Ecosystem::Cmake, "plugin"),
+            name: "plugin".to_string(),
+            ecosystem: Ecosystem::Cmake,
+            cargo_publishable: false,
+            development_dependencies: Vec::new(),
+            manifest_path: root.join("CMakeLists.txt"),
+            js_package_manager: None,
+            task_opt_ins: BTreeMap::new(),
+            bridged_dependencies: vec![],
+            internal_dependencies: vec![],
+        }
+    }
+
+    #[test]
+    fn stamps_cmake_project_version_preserving_other_text() {
+        let root = temp_dir("stamp-cmake");
+        let original = "cmake_minimum_required(VERSION 3.27)\nproject(plugin # name\n    VERSION 0.1.0\n    LANGUAGES CXX)\nset(V 0.1.0)\n";
+        fs::write(root.join("CMakeLists.txt"), original).unwrap();
+
+        let modified = stamp_all(&root, &[cmake_package(&root)], "1.2.3-beta.1").unwrap();
+
+        assert_eq!(modified.len(), 1);
+        assert_eq!(
+            fs::read_to_string(root.join("CMakeLists.txt")).unwrap(),
+            original.replace("VERSION 0.1.0", "VERSION 1.2.3")
+        );
+    }
+
+    #[test]
+    fn skips_cmake_project_without_version() {
+        let root = temp_dir("stamp-cmake-unversioned");
+        let original = "project(plugin LANGUAGES CXX)\n";
+        fs::write(root.join("CMakeLists.txt"), original).unwrap();
+
+        let modified = stamp_all(&root, &[cmake_package(&root)], "2.0.0").unwrap();
+
+        assert!(modified.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join("CMakeLists.txt")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn exclude_versions_matches_cmake_project_version() {
+        let root = temp_dir("stamp-cmake-excluded");
+        fs::write(
+            root.join("CMakeLists.txt"),
+            "project(plugin VERSION 0.0.0)\n",
+        )
+        .unwrap();
+        let options = StampOptions {
+            exclude_versions: vec!["0.0.0".to_string()],
+            ..Default::default()
+        };
+
+        let modified = stamp_selected(&root, &[cmake_package(&root)], "2.0.0", &options).unwrap();
+
+        assert!(modified.is_empty());
     }
 
     #[test]

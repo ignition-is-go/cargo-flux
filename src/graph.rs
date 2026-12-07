@@ -1221,7 +1221,10 @@ fn root_package_owned_change(path: &Path) -> bool {
 
 fn is_package_manifest(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        name == "Cargo.toml" || name == "package.json" || name == "pyproject.toml"
+        name == "Cargo.toml"
+            || name == "package.json"
+            || name == "pyproject.toml"
+            || name == "CMakeLists.txt"
     })
 }
 
@@ -1240,6 +1243,7 @@ fn workspace_wide_change(path: &Path) -> bool {
         "bun.lockb",
         "pyproject.toml",
         "uv.lock",
+        "CMakePresets.json",
         "rust-toolchain",
         "rust-toolchain.toml",
     ];
@@ -1535,6 +1539,7 @@ fn style_task_label(label: &str, use_color: bool) -> String {
         match ecosystem_label {
             "cargo" => crate::manifest::Ecosystem::Cargo,
             "uv" => crate::manifest::Ecosystem::Uv,
+            "cmake" => crate::manifest::Ecosystem::Cmake,
             _ => crate::manifest::Ecosystem::Js,
         },
         match ecosystem_label {
@@ -1570,6 +1575,7 @@ fn style_path_label(label: &str) -> String {
         match ecosystem_label {
             "cargo" => crate::manifest::Ecosystem::Cargo,
             "uv" => crate::manifest::Ecosystem::Uv,
+            "cmake" => crate::manifest::Ecosystem::Cmake,
             _ => crate::manifest::Ecosystem::Js,
         },
         match ecosystem_label {
@@ -3016,6 +3022,7 @@ cargo = ["cargo", "check"]
                 Ecosystem::Cargo => PathBuf::from(format!("{name}/Cargo.toml")),
                 Ecosystem::Js => PathBuf::from(format!("{name}/package.json")),
                 Ecosystem::Uv => PathBuf::from(format!("{name}/pyproject.toml")),
+                Ecosystem::Cmake => PathBuf::from(format!("{name}/CMakeLists.txt")),
             },
             js_package_manager: None,
             task_opt_ins: make_task_opt_ins(task_opt_ins),
