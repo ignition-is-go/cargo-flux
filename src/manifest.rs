@@ -9,6 +9,7 @@ pub enum Ecosystem {
     Cargo,
     Js,
     Uv,
+    Cmake,
 }
 
 impl Display for Ecosystem {
@@ -17,6 +18,7 @@ impl Display for Ecosystem {
             Ecosystem::Cargo => write!(f, "cargo"),
             Ecosystem::Js => write!(f, "js"),
             Ecosystem::Uv => write!(f, "uv"),
+            Ecosystem::Cmake => write!(f, "cmake"),
         }
     }
 }
@@ -29,6 +31,7 @@ impl std::str::FromStr for Ecosystem {
             "cargo" => Ok(Ecosystem::Cargo),
             "js" => Ok(Ecosystem::Js),
             "uv" => Ok(Ecosystem::Uv),
+            "cmake" => Ok(Ecosystem::Cmake),
             _ => bail!("unknown ecosystem `{value}`"),
         }
     }
@@ -185,6 +188,7 @@ fn colorize_display_label_with_style(
     let color = match (ecosystem, js_package_manager) {
         (Ecosystem::Cargo, _) => 208,
         (Ecosystem::Uv, _) => 42,
+        (Ecosystem::Cmake, _) => 33,
         (Ecosystem::Js, Some(JsPackageManager::Npm)) => 196,
         (Ecosystem::Js, Some(JsPackageManager::Pnpm)) => 220,
         (Ecosystem::Js, Some(JsPackageManager::Yarn)) => 39,

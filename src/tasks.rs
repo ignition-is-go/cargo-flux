@@ -664,6 +664,7 @@ struct TaskDefinition {
     yarn: Option<CommandSpec>,
     bun: Option<CommandSpec>,
     uv: Option<CommandSpec>,
+    cmake: Option<CommandSpec>,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +699,8 @@ struct EcosystemTaskDependencies {
     js: Vec<TargetedTaskDependency>,
     #[serde(default, deserialize_with = "deserialize_targeted_task_dependencies")]
     uv: Vec<TargetedTaskDependency>,
+    #[serde(default, deserialize_with = "deserialize_targeted_task_dependencies")]
+    cmake: Vec<TargetedTaskDependency>,
 }
 
 impl EcosystemTaskDependencies {
@@ -706,6 +709,7 @@ impl EcosystemTaskDependencies {
             Ecosystem::Cargo => self.cargo.clone(),
             Ecosystem::Js => self.js.clone(),
             Ecosystem::Uv => self.uv.clone(),
+            Ecosystem::Cmake => self.cmake.clone(),
         }
     }
 }
@@ -805,6 +809,7 @@ impl TaskDefinition {
             || self.yarn.is_some()
             || self.bun.is_some()
             || self.uv.is_some()
+            || self.cmake.is_some()
     }
 
     fn command_for(&self, package: &Package) -> Option<TaskCommand> {
@@ -829,6 +834,7 @@ impl TaskDefinition {
                 JsPackageManager::Npm => self.npm.as_ref().or(self.default_command.as_ref()),
             },
             Ecosystem::Uv => self.uv.as_ref().or(self.default_command.as_ref()),
+            Ecosystem::Cmake => self.cmake.as_ref().or(self.default_command.as_ref()),
         }?;
         Some(spec.to_command())
     }
@@ -1011,6 +1017,46 @@ uv = ["uv", "run", "python", "-m", "build"]
         assert_eq!(
             resolved.command,
             super::TaskCommand::Argv(vec!["cargo".into(), "build".into()])
+        );
+    }
+
+    #[test]
+    fn resolves_cmake_variant_then_default() {
+        let root = temp_dir("cmake-variant");
+        fs::write(
+            root.join("flux.toml"),
+            r#"[tasks.build]
+cmake = ["cmake", "--build", "build"]
+default = ["make"]
+
+[tasks.lint]
+default = ["clang-tidy"]
+"#,
+        )
+        .expect("write config");
+
+        let registry = TaskRegistry::load(&root).expect("load registry");
+        let package = Package {
+            id: PackageId::new(Ecosystem::Cmake, "plugin"),
+            name: "plugin".into(),
+            ecosystem: Ecosystem::Cmake,
+            cargo_publishable: false,
+            development_dependencies: Vec::new(),
+            manifest_path: root.join("plugin/CMakeLists.txt"),
+            js_package_manager: None,
+            task_opt_ins: Default::default(),
+            bridged_dependencies: Default::default(),
+            internal_dependencies: vec![],
+        };
+
+        let argv = |args: &[&str]| TaskCommand::Argv(args.iter().map(|a| a.to_string()).collect());
+        assert_eq!(
+            registry.resolve(&package, "build").expect("build").command,
+            argv(&["cmake", "--build", "build"])
+        );
+        assert_eq!(
+            registry.resolve(&package, "lint").expect("lint").command,
+            argv(&["clang-tidy"])
         );
     }
 
