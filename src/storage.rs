@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::cache::Store;
 
+pub(crate) mod nearest;
 mod parallel;
 pub(crate) mod space;
 
@@ -399,6 +400,7 @@ fn verify(stage: &Path, manifest: &Manifest, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Restore the first key that exists and return it.
 pub fn restore(
     root: &Path,
     store: &Store,
@@ -406,7 +408,7 @@ pub fn restore(
     paths: &[PathBuf],
     required: bool,
     reserve: u64,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     validate_paths(paths)?;
     ensure!(!keys.is_empty(), "declare at least one storage key");
     for key in keys {
@@ -467,7 +469,7 @@ pub fn restore(
             Ok(true)
         })();
         match attempt {
-            Ok(true) => return Ok(true),
+            Ok(true) => return Ok(Some(key.clone())),
             Ok(false) => (),
             Err(error)
                 if !required && error.downcast_ref::<space::InsufficientSpace>().is_some() =>
@@ -479,7 +481,7 @@ pub fn restore(
     }
     ensure!(!required, "required storage artifact was not found");
     println!("storage miss");
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -518,24 +520,30 @@ mod tests {
         save(producer.path(), &store, "artifact/run/one", &paths, None)?;
         fs::create_dir(consumer.path().join("dist"))?;
         fs::write(consumer.path().join("dist/stale"), "stale")?;
-        assert!(restore(
-            consumer.path(),
-            &store,
-            &["absent".into(), "artifact/run/one".into()],
-            &paths,
-            true,
-            0,
-        )?);
+        assert_eq!(
+            restore(
+                consumer.path(),
+                &store,
+                &["absent".into(), "artifact/run/one".into()],
+                &paths,
+                true,
+                0,
+            )?,
+            Some("artifact/run/one".into())
+        );
         assert_eq!(fs::read(consumer.path().join("dist/binary"))?, b"compiled");
         assert!(!consumer.path().join("dist/stale").exists());
-        assert!(!restore(
-            consumer.path(),
-            &store,
-            &["absent".into()],
-            &paths,
-            false,
-            0,
-        )?);
+        assert!(
+            restore(
+                consumer.path(),
+                &store,
+                &["absent".into()],
+                &paths,
+                false,
+                0,
+            )?
+            .is_none()
+        );
         assert!(restore(consumer.path(), &store, &["absent".into()], &paths, true, 0).is_err());
         assert!(
             restore(
@@ -614,14 +622,17 @@ mod tests {
         let reserve = fs2::available_space(root.path())?
             .checked_sub(64 * 1024 * 1024)
             .context("test needs 64 MiB of free disk")?;
-        assert!(!restore(
-            root.path(),
-            &Store::default(),
-            &["expanded".into()],
-            &["dist".into()],
-            false,
-            reserve
-        )?);
+        assert!(
+            restore(
+                root.path(),
+                &Store::default(),
+                &["expanded".into()],
+                &["dist".into()],
+                false,
+                reserve
+            )?
+            .is_none()
+        );
         assert_eq!(fs::read(root.path().join("dist/original"))?, b"preserved");
         assert!(!root.path().join("dist/large").exists());
         Ok(())
@@ -682,7 +693,7 @@ pub fn restore_into(
     required: bool,
     destination: &Path,
     reserve: u64,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if destination == Path::new(".") {
         return restore(root, store, keys, paths, required, reserve);
     }

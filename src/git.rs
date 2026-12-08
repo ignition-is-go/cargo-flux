@@ -73,7 +73,7 @@ pub fn get_changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn git_output<const N: usize>(root: &Path, args: [&str; N]) -> Result<String> {
+pub(crate) fn git_output<const N: usize>(root: &Path, args: [&str; N]) -> Result<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)

@@ -529,14 +529,17 @@ mod tests {
         archive.into_inner()?.finish()?;
         let legacy_bytes = fs::read(&object)?;
         fs::remove_dir_all(root.path().join("dist"))?;
-        assert!(restore(
-            root.path(),
-            &Store::default(),
-            &["shared".into()],
-            &["dist".into()],
-            true,
-            0,
-        )?);
+        assert!(
+            restore(
+                root.path(),
+                &Store::default(),
+                &["shared".into()],
+                &["dist".into()],
+                true,
+                0,
+            )?
+            .is_some()
+        );
         assert_eq!(fs::read(root.path().join("dist/output"))?, b"legacy");
         fs::write(root.path().join("dist/output"), "parallel")?;
         super::super::save(
