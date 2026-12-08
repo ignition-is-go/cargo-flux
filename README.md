@@ -330,6 +330,35 @@ cargo flux storage restore --snapshot rust-build \
 Optional misses or capacity rejections allow the build to continue; `--required` makes the restore mandatory.
 Capacity checks cannot reserve space against other writers.
 
+### Key snapshots by source tree
+
+Instead of one key per scope, `--nearest PREFIX` keys each snapshot by the Git
+tree of `HEAD`, so a run starts from the closest source state that was built:
+
+```sh
+KEY=$(cargo flux storage key --plugin cargo --scope build)
+cargo flux storage restore --snapshot rust-build --nearest "$KEY" --lane "$BRANCH"
+cargo flux storage sources --restore
+cargo flux run build
+cargo flux storage sources
+cargo flux storage save --snapshot rust-build --nearest "$KEY" --lane "$BRANCH"
+```
+
+Restore tries, in order: the snapshot for this exact tree; the tree the lane
+last saved; then the trees of up to `--depth` (default 30) ancestor commits,
+nearest first. Any `--key` values are tried after these, for snapshots saved
+before tree keys.
+
+- A squash merge of an up-to-date branch has the same tree the branch's run
+  built, so the merge run restores it exactly.
+- A pull request checked out as a merge commit gets a new commit whenever its
+  base moves. Use a lane per pull request (for example `pr-123`) so its next
+  run still finds its previous snapshot.
+- When restore hit this exact tree, save skips the upload, because the stored
+  snapshot already matches. It still points the lane at the tree.
+
+The repository needs enough history to walk; use a full or deep clone in CI.
+
 For one-off saves, use inline flags instead of a named snapshot:
 
 ```sh

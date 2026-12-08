@@ -512,3 +512,124 @@ fn named_snapshot_contracts_cannot_be_mixed_with_inline_flags() {
         }
     }
 }
+
+#[test]
+fn nearest_snapshots_follow_git_trees_ancestors_and_lanes() {
+    let root = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-flux"))
+            .arg("--root")
+            .arg(root.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let commit = |source: &str| {
+        fs::write(root.path().join("source.rs"), source).unwrap();
+        git(&["add", "source.rs"]);
+        git(&["commit", "--quiet", "-m", source]);
+        git(&["rev-parse", "HEAD^{tree}"])
+    };
+    let build = |output: &str| {
+        fs::create_dir_all(root.path().join("target")).unwrap();
+        fs::write(root.path().join("target/output"), output).unwrap();
+    };
+    let built = || fs::read_to_string(root.path().join("target/output")).unwrap();
+    let restore = |lane: &str| {
+        fs::remove_dir_all(root.path().join("target")).ok();
+        run(&[
+            "storage",
+            "restore",
+            "--nearest",
+            "p",
+            "--lane",
+            lane,
+            "--path",
+            "target",
+        ])
+    };
+    let save = |lane: &str| {
+        run(&[
+            "storage",
+            "save",
+            "--nearest",
+            "p",
+            "--lane",
+            lane,
+            "--path",
+            "target",
+        ])
+    };
+
+    git(&["init", "--quiet", "--initial-branch", "dev"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(
+        root.path().join("flux.toml"),
+        format!(
+            "[cache]\ndirectory={:?}\n",
+            objects.path().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join(".gitignore"),
+        "target/\n.flux/\nflux.toml\n",
+    )
+    .unwrap();
+    git(&["add", ".gitignore"]);
+
+    // Cold: nothing to restore.
+    let first = commit("one");
+    assert!(restore("dev").contains("storage miss"));
+    build("one");
+    save("dev");
+
+    // A child commit starts from its parent's snapshot, then saves its own.
+    let second = commit("two");
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{first}")));
+    assert_eq!(built(), "one");
+    build("two");
+    assert!(!save("dev").contains("skipped"));
+
+    // The same tree again restores exactly and does not upload it twice.
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
+    assert!(save("dev").contains("storage skipped save"));
+
+    // A branch off the first commit is not a descendant of the second, but
+    // the lane pointer still offers the second ahead of the shared ancestor.
+    git(&["switch", "--quiet", "--create", "feature", "HEAD~1"]);
+    commit("three");
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
+    assert_eq!(built(), "two");
+    // Without a lane, the nearest ancestor wins.
+    assert!(restore("other").contains(&format!("storage hit: p/tree/{first}")));
+
+    // A squash merge carrying the same source as a saved tree hits it exactly.
+    git(&["switch", "--quiet", "dev"]);
+    git(&["reset", "--quiet", "--hard", "HEAD~1"]);
+    let squashed = commit("two");
+    assert_eq!(squashed, second);
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
+    assert!(save("dev").contains("storage skipped save"));
+}

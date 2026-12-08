@@ -82,6 +82,8 @@ fn main() -> Result<()> {
             } => storage::sources(&root, path, *restore, include)?,
             cli::StorageCommand::Save {
                 key,
+                nearest,
+                lane,
                 paths,
                 artifact,
                 plugin,
@@ -109,10 +111,31 @@ fn main() -> Result<()> {
                 let policy = plugin
                     .map(|name| plugins::snapshot_policy(name, options))
                     .transpose()?;
-                storage::save(&root, tasks.cache_store(), key, paths, policy.as_deref())?;
+                let store = tasks.cache_store();
+                if let Some(prefix) = nearest {
+                    let lineage =
+                        storage::nearest::Lineage::of_head(&root, prefix, lane.as_deref())?;
+                    if lineage.restored_exactly(&root) {
+                        println!(
+                            "storage skipped save: {} was restored unchanged",
+                            lineage.key()
+                        );
+                    } else {
+                        storage::save(&root, store, &lineage.key(), paths, policy.as_deref())?;
+                    }
+                    lineage.write_lane(&root, store)?;
+                } else {
+                    let key = key
+                        .as_deref()
+                        .expect("clap requires --key without --nearest");
+                    storage::save(&root, store, key, paths, policy.as_deref())?;
+                }
             }
             cli::StorageCommand::Restore {
                 keys,
+                nearest,
+                lane,
+                depth,
                 paths,
                 artifact,
                 destination,
@@ -129,15 +152,37 @@ fn main() -> Result<()> {
                         .transpose()?
                         .unwrap_or(paths)
                 };
-                storage::restore_into(
+                let store = tasks.cache_store();
+                let lineage = nearest
+                    .as_deref()
+                    .map(|prefix| {
+                        storage::nearest::Lineage::of_head(&root, prefix, lane.as_deref())
+                    })
+                    .transpose()?;
+                let mut candidates = match &lineage {
+                    Some(lineage) => lineage.candidates(&root, store, *depth)?,
+                    None => Vec::new(),
+                };
+                for key in keys {
+                    if !candidates.contains(key) {
+                        candidates.push(key.clone());
+                    }
+                }
+                if lineage.is_some() {
+                    eprintln!("storage trying {} keys, nearest first", candidates.len());
+                }
+                let hit = storage::restore_into(
                     &root,
-                    tasks.cache_store(),
-                    keys,
+                    store,
+                    &candidates,
                     paths,
                     *required,
                     destination,
                     *reserve_bytes,
                 )?;
+                if let Some(lineage) = &lineage {
+                    lineage.record_restore(&root, hit.as_deref())?;
+                }
             }
         }
         return Ok(());

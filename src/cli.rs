@@ -160,8 +160,16 @@ pub enum StorageCommand {
         /// Repeatable plugin-specific KEY=VALUE option.
         #[arg(long = "plugin-option", requires = "plugin")]
         plugin_options: Vec<String>,
-        #[arg(long)]
-        key: String,
+        #[arg(long, required_unless_present = "nearest", conflicts_with = "nearest")]
+        key: Option<String>,
+        /// Save under `<PREFIX>/tree/<git tree of HEAD>`, unless `restore
+        /// --nearest` restored that exact snapshot already.
+        #[arg(long, value_name = "PREFIX")]
+        nearest: Option<String>,
+        /// Branch or pull request to point at the saved tree, so its next run
+        /// tries it even when it is no longer an ancestor.
+        #[arg(long, requires = "nearest")]
+        lane: Option<String>,
         #[arg(
             long = "path",
             required_unless_present_any = ["artifact", "snapshot"],
@@ -179,8 +187,19 @@ pub enum StorageCommand {
         /// Leave this many free bytes after downloading and extracting the snapshot.
         #[arg(long, default_value_t = 0)]
         reserve_bytes: u64,
-        #[arg(long = "key", required = true)]
+        /// Keys to try in order; with `--nearest`, tried after its candidates.
+        #[arg(long = "key", required_unless_present = "nearest")]
         keys: Vec<String>,
+        /// Try `<PREFIX>/tree/<tree>` for HEAD's tree, then the lane's last
+        /// saved tree, then the trees of HEAD's ancestors, nearest first.
+        #[arg(long, value_name = "PREFIX", conflicts_with = "destination")]
+        nearest: Option<String>,
+        /// Branch or pull request whose last saved tree to try second.
+        #[arg(long, requires = "nearest")]
+        lane: Option<String>,
+        /// How many ancestor commits to search.
+        #[arg(long, default_value_t = 30, requires = "nearest")]
+        depth: usize,
         #[arg(
             long = "path",
             required_unless_present_any = ["artifact", "snapshot"],
