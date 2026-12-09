@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 #[test]
-fn large_archives_download_concurrently_with_pinned_etags() {
+fn large_snapshot_blobs_download_as_concurrent_ranges() {
     let source = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("flux.toml"), "").unwrap();
     std::fs::create_dir(source.path().join("dist")).unwrap();
@@ -31,14 +31,7 @@ fn large_archives_download_concurrently_with_pinned_etags() {
         "{}",
         String::from_utf8_lossy(&saved.stderr)
     );
-    let archive = std::fs::read_dir(source.path().join(".flux/cache/objects/v2"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let length = std::fs::metadata(&archive).unwrap().len();
-    assert!(length >= 64 * 1024 * 1024);
+    let objects = source.path().join(".flux/cache");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -53,7 +46,7 @@ fn large_archives_download_concurrently_with_pinned_etags() {
         while !stopped.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut connection, _)) => {
-                    let archive = archive.clone();
+                    let objects = objects.clone();
                     let peak = peak.clone();
                     let active = active.clone();
                     let arrivals = arrivals.clone();
@@ -68,16 +61,26 @@ fn large_archives_download_concurrently_with_pinned_etags() {
                             headers.push_str(&line);
                             if line == "\r\n" { break; }
                         }
-                        if headers.starts_with("HEAD ") {
-                            write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nETag: \"snapshot-version\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n").unwrap();
+                        let name = headers
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .strip_prefix("/fixture/cargo-flux/v1/")
+                            .unwrap()
+                            .to_owned();
+                        let Ok(length) = std::fs::metadata(objects.join(&name)).map(|meta| meta.len()) else {
+                            write!(connection, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                             return;
-                        }
+                        };
                         let headers = headers.to_ascii_lowercase();
-                        assert!(headers.contains("if-match: \"snapshot-version\""), "range is not pinned to one object version");
-                        let range = headers.lines().find_map(|line| line.strip_prefix("range: bytes=")).unwrap();
+                        let Some(range) = headers.lines().find_map(|line| line.strip_prefix("range: bytes=")) else {
+                            write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n").unwrap();
+                            std::io::copy(&mut std::fs::File::open(objects.join(&name)).unwrap(), &mut connection).unwrap();
+                            return;
+                        };
                         let (start,end) = range.split_once('-').unwrap();
                         let start: u64 = start.parse().unwrap(); let end: u64 = end.trim().parse().unwrap();
-                        assert!(end-start < 8*1024*1024);
+                        assert!(end-start < 8*1024*1024, "range larger than one part");
                         let running = active.fetch_add(1, Ordering::SeqCst)+1;
                         peak.fetch_max(running, Ordering::SeqCst);
                         let (lock, changed) = &*arrivals;
@@ -88,8 +91,8 @@ fn large_archives_download_concurrently_with_pinned_etags() {
                             count = changed.wait_timeout(count, remaining).unwrap().0;
                         }
                         drop(count);
-                        write!(connection, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nETag: \"snapshot-version\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n", end-start+1).unwrap();
-                        let mut input = std::fs::File::open(archive).unwrap(); input.seek(SeekFrom::Start(start)).unwrap();
+                        write!(connection, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n", end-start+1).unwrap();
+                        let mut input = std::fs::File::open(objects.join(&name)).unwrap(); input.seek(SeekFrom::Start(start)).unwrap();
                         std::io::copy(&mut input.take(end-start+1), &mut connection).unwrap();
                         active.fetch_sub(1, Ordering::SeqCst);
                     }));
@@ -136,7 +139,10 @@ fn large_archives_download_concurrently_with_pinned_etags() {
         "{}",
         String::from_utf8_lossy(&restored.stderr)
     );
-    assert_eq!(maximum.load(Ordering::SeqCst), 4);
+    assert!(
+        maximum.load(Ordering::SeqCst) >= 4,
+        "ranges were not concurrent"
+    );
     assert_eq!(
         std::fs::read(destination.path().join("dist/payload")).unwrap(),
         bytes

@@ -140,6 +140,19 @@ pub enum StorageCommand {
         #[arg(long, requires = "selection")]
         affected: Option<String>,
     },
+    /// Delete snapshot manifests older than --max-age-days, then packs that no
+    /// remaining manifest references and that have been unreferenced for
+    /// --grace-hours. Run it on a schedule; nothing else bounds pack growth.
+    /// Archives saved by earlier releases under objects/v2/ are left alone.
+    Gc {
+        #[arg(long)]
+        max_age_days: Option<u64>,
+        #[arg(long, default_value_t = 24)]
+        grace_hours: u64,
+        /// Report what would be deleted without deleting it.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Record or restore unchanged source timestamps alongside a Cargo snapshot.
     Sources {
         #[arg(long, default_value = "target")]

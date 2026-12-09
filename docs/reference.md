@@ -374,16 +374,60 @@ With `--nearest PREFIX`, keys are `PREFIX/tree/<git tree>` instead:
 restore tries `HEAD`'s tree, the tree the `--lane` last saved, then up to
 `--depth` ancestor trees, and save skips the upload when restore hit the same
 tree and the saved paths have not gained, lost or resized a file since. See the README section on keying snapshots by source tree.
-Archives preserve executable modes, sparse holes and exact file timestamps;
-contents are verified in staging before existing outputs are replaced.
+Snapshots preserve executable modes, sparse holes and exact file timestamps;
+fetched contents are verified in staging before existing outputs change.
 
-Storage hashes and verifies files with up to eight workers. Snapshot creation
-and extraction use up to eight independent zstd-compressed tar shards, bounded
-by available CPU parallelism. Files are balanced by allocated size on Unix to
-account for sparse linker outputs. Workers write buffered compressed extents
-directly into one temporary snapshot; an index supports parallel extraction
-without temporary shard copies. Restored files are verified before promotion.
-All temporary archives and staging are removed on success or failure.
+Snapshots are content-addressed. A save writes a small zstd-compressed JSON
+manifest to `objects/v3/<sha256 of key>`, listing each file's path, mode,
+modification time, size, allocated extents and SHA-256 digest. File contents
+live in shared, immutable packs under `cas/packs/<sha256 of pack>`. A pack holds
+about 64 MiB of uncompressed blobs, each compressed as an independent zstd
+frame, and each manifest entry names its blob's pack, offset and length.
+
+A save reuses every blob named by the manifest that this checkout last restored
+or saved for the same paths, once a request confirms that each referenced pack
+still exists. All other blobs go into new packs. An unchanged tree uploads only
+its manifest, and a one-file change uploads one pack. Packs are named by their
+contents, so an identical re-upload replaces nothing.
+
+A restore keeps every local file whose content already matches its manifest
+entry, fetches the missing blobs with byte-range requests, deletes files and
+directories that the manifest does not list, and then sets modes and
+modification times. The result equals the saved tree. Blobs are downloaded and
+verified in a staging directory before any existing output changes. Matching
+files are recognized without reading them: `.flux/storage/hashes-v1.json`
+remembers each file's digest together with its device, inode, size,
+modification time and status-change time. A program cannot set the
+status-change time, so any write invalidates the entry. Platforms without that
+field hash candidate files of the right size instead.
+
+Storage hashes, compresses and decompresses with up to eight workers. Large
+ranges are fetched as concurrent 8 MiB requests. Sparse files are restored with
+their holes. Temporary packs and staging are removed on success or failure.
+
+A manifest that names a pack the store no longer holds, or that uses a newer
+format, is skipped like a miss when the restore is optional.
+
+Garbage collection is explicit. Nothing else bounds pack growth, and a
+lifecycle rule on `cas/` would delete packs that live manifests still reference:
+
+```bash
+cargo flux storage gc --max-age-days 14
+cargo flux storage gc --max-age-days 14 --dry-run
+```
+
+`gc` deletes `objects/v3/` manifests older than `--max-age-days` (when given),
+then deletes packs that no remaining manifest references. A pack is deleted only
+after it has been unreferenced for `--grace-hours` (default 24) across `gc`
+runs and was uploaded at least that long ago. The first-seen times are kept in
+`cas/unreferenced.json`. The grace period protects saves that are still running.
+A save that reuses a pack in the last moments of its grace period can lose it,
+and a later restore of that snapshot is then a miss rather than a corrupt tree.
+Run `gc` on a schedule, for example nightly. Age is measured from the save, so a
+snapshot restored unchanged for longer than `--max-age-days` expires and the
+next run rebuilds and saves it. A bucket lifecycle rule may expire `objects/`
+by age, but never `cas/`. `gc` leaves `objects/v2/` archives and lane pointers
+alone.
 
 Snapshot selection is an optional ecosystem-plugin capability. `storage save`
 without `--plugin` archives all declared inputs, including empty directories.
@@ -459,20 +503,23 @@ The default manifest is `Cargo.toml`. Selection uses offline Cargo metadata and
 the declared workspaces' lockfiles. Existing Cargo profile locks are held while
 the snapshot is prepared. Complete builds before saving.
 
-Compiler snapshots and generic artifacts use the existing `objects/v2/` format.
-Published v0.11.8 readers can restore compiler snapshots written with pruning.
-Restore also reads legacy `objects/` snapshots. Existing compatibility keys
-continue to address warm snapshots across this update.
+Compiler snapshots and generic artifacts are saved in the content-addressed
+format. Restore tries `objects/v3/`, then the sharded `objects/v2/` archives and
+legacy `objects/` snapshots, so existing keys stay warm across this update.
+Older releases do not read `objects/v3/`, so a key saved only by this release is
+a miss for them, not an error.
 
-Restore checks free space before downloading the compressed archive and before
-extracting its expanded contents. `--reserve-bytes N` preserves additional free
+Restore checks free space before writing the files it fetches, and for legacy
+archives before downloading and before extracting. `--reserve-bytes N` preserves additional free
 space on each filesystem involved. Insufficient space skips an optional
 snapshot. A required restore fails and preserves existing outputs. These checks
 use available space at the time of admission. Concurrent writers can consume
 space during a restore.
 
-Native S3 transfers use up to four concurrent 8 MiB upload parts or download
-ranges; large downloads pin ranges to one ETag and buffer disk writes. Storage
+Native S3 transfers use up to four concurrent 8 MiB upload parts. Snapshot
+packs download as up to sixteen concurrent ranges; packs never change, so the
+ranges need no ETag. Legacy archives download as four concurrent ranges pinned
+to one ETag. Storage
 reports hash, compression, verification, transfer and extraction times to stderr,
 including compressed byte counts and download throughput, so CPU and disk work
 can be distinguished from transfer costs.

@@ -21,7 +21,7 @@ fn credential(name: &str) -> Result<String> {
         .with_context(|| format!("{name} is missing or empty"))
 }
 
-fn storage_error(operation: &str, error: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn storage_error(operation: &str, error: impl std::fmt::Display) -> anyhow::Error {
     // Do not forward HTTP diagnostics that may contain request/auth material.
     let message = error.to_string();
     let category = [
@@ -42,13 +42,8 @@ fn storage_error(operation: &str, error: impl std::fmt::Display) -> anyhow::Erro
     )
 }
 
-pub(crate) fn transfer(
-    config: &S3,
-    key: &str,
-    operation: &str,
-    file: &Path,
-    reserve: u64,
-) -> Result<bool> {
+/// Build a client from explicit Flux credentials, with the request deadline.
+pub(crate) fn client(config: &S3) -> Result<(object_store::aws::AmazonS3, Duration)> {
     let bucket = configured_value(&config.bucket, &config.bucket_env, "bucket")?
         .context("S3 cache requires bucket or bucket_env")?;
     ensure!(
@@ -92,14 +87,25 @@ pub(crate) fn transfer(
     {
         builder = builder.with_token(token);
     }
+    let store = builder
+        .build()
+        .map_err(|error| storage_error("configuration", error))?;
+    Ok((store, duration))
+}
+
+pub(crate) fn transfer(
+    config: &S3,
+    key: &str,
+    operation: &str,
+    file: &Path,
+    reserve: u64,
+) -> Result<bool> {
+    let (store, duration) = client(config)?;
     let location = ObjectPath::parse(format!("{}/{key}.tar", config.prefix.trim_matches('/')))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let store = builder
-            .build()
-            .map_err(|error| storage_error("configuration", error))?;
         let deadline = tokio::time::Instant::now() + duration;
         let expired = || {
             anyhow!(
@@ -179,63 +185,77 @@ pub(crate) fn transfer(
             .map_err(|_| expired())?;
         }
 
-        let length = std::fs::metadata(file)?.len();
-        if length <= PART_SIZE {
-            return tokio::time::timeout_at(deadline, async {
-                let bytes = tokio::fs::read(file).await?;
-                store
-                    .put(&location, bytes.into())
+        upload_file(&store, &location, file, deadline)
+            .await
+            .map(|()| true)
+            .map_err(|error| {
+                if error.is::<tokio::time::error::Elapsed>() {
+                    expired()
+                } else {
+                    error
+                }
+            })
+    })
+}
+
+/// Upload a file in fixed-size parts within `deadline`. Shared by the build
+/// cache and the content-addressed snapshot store.
+pub(crate) async fn upload_file(
+    store: &dyn ObjectStore,
+    location: &ObjectPath,
+    file: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let operation = "upload";
+    let length = std::fs::metadata(file)?.len();
+    if length <= PART_SIZE {
+        let bytes = tokio::time::timeout_at(deadline, tokio::fs::read(file)).await??;
+        tokio::time::timeout_at(deadline, store.put(location, bytes.into()))
+            .await?
+            .map_err(|error| storage_error(operation, error))?;
+        return Ok(());
+    }
+    // Fixed-size parts bound memory and work with MinIO and other S3 stores.
+    let mut upload = tokio::time::timeout_at(deadline, store.put_multipart(location))
+        .await?
+        .map_err(|error| storage_error(operation, error))?;
+    let result = tokio::time::timeout_at(deadline, async {
+        let mut input = tokio::fs::File::open(file).await?;
+        input.set_max_buf_size(PART_SIZE as usize);
+        let mut remaining = length;
+        let mut pending = FuturesUnordered::new();
+        while remaining > 0 {
+            let size = remaining.min(PART_SIZE) as usize;
+            let mut bytes = vec![0; size];
+            input.read_exact(&mut bytes).await?;
+            pending.push(upload.put_part(bytes.into()));
+            if pending.len() >= 4 {
+                pending
+                    .try_next()
                     .await
                     .map_err(|error| storage_error(operation, error))?;
-                Ok(true)
-            })
-            .await
-            .map_err(|_| expired())?;
-        }
-
-        // Fixed-size parts bound memory and work with MinIO and other S3 stores.
-        let mut upload = tokio::time::timeout_at(deadline, store.put_multipart(&location))
-            .await
-            .map_err(|_| expired())?
-            .map_err(|error| storage_error(operation, error))?;
-        let result = tokio::time::timeout_at(deadline, async {
-            let mut input = tokio::fs::File::open(file).await?;
-            input.set_max_buf_size(PART_SIZE as usize);
-            let mut remaining = length;
-            let mut pending = FuturesUnordered::new();
-            while remaining > 0 {
-                let size = remaining.min(PART_SIZE) as usize;
-                let mut bytes = vec![0; size];
-                input.read_exact(&mut bytes).await?;
-                pending.push(upload.put_part(bytes.into()));
-                if pending.len() >= 4 {
-                    pending
-                        .try_next()
-                        .await
-                        .map_err(|error| storage_error(operation, error))?;
-                }
-                remaining -= size as u64;
             }
-            while pending
-                .try_next()
-                .await
-                .map_err(|error| storage_error(operation, error))?
-                .is_some()
-            {}
-            upload
-                .complete()
-                .await
-                .map_err(|error| storage_error(operation, error))?;
-            Ok::<_, anyhow::Error>(true)
-        })
-        .await
-        .map_err(|_| expired())
-        .and_then(|result| result);
-        if result.is_err() {
-            // Cleanup has its own short bound; never turn a failed upload into
-            // a published cache entry or an unbounded teardown.
-            let _ = tokio::time::timeout(Duration::from_secs(5), upload.abort()).await;
+            remaining -= size as u64;
         }
-        result
+        while pending
+            .try_next()
+            .await
+            .map_err(|error| storage_error(operation, error))?
+            .is_some()
+        {}
+        upload
+            .complete()
+            .await
+            .map_err(|error| storage_error(operation, error))?;
+        Ok::<_, anyhow::Error>(())
     })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    if result.is_err() {
+        // Cleanup has its own short bound; never turn a failed upload into
+        // a published cache entry or an unbounded teardown.
+        let _ = tokio::time::timeout(Duration::from_secs(5), upload.abort()).await;
+    }
+    result
 }

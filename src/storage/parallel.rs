@@ -1,6 +1,9 @@
 //! Indexed, independently compressed tar shards. Legacy snapshots remain readable.
 use super::*;
-use std::io::{BufReader, BufWriter, Seek, SeekFrom};
+#[cfg(test)]
+use std::io::BufWriter;
+use std::io::{BufReader, Seek, SeekFrom};
+#[cfg(test)]
 use std::sync::Mutex;
 
 pub(super) const MAGIC: &[u8; 8] = b"FLUXSH02";
@@ -20,6 +23,7 @@ struct Shard {
     files: BTreeSet<PathBuf>,
 }
 
+#[cfg(test)]
 fn directories(root: &Path, path: &Path, output: &mut BTreeMap<PathBuf, u32>) -> Result<()> {
     let metadata = fs::symlink_metadata(root.join(path))?;
     ensure!(!metadata.file_type().is_symlink(), "storage symlink");
@@ -39,6 +43,7 @@ fn directories(root: &Path, path: &Path, output: &mut BTreeMap<PathBuf, u32>) ->
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn save(
     root: &Path,
     output: &mut fs::File,
@@ -144,12 +149,14 @@ pub(super) fn save(
     Ok(())
 }
 
+#[cfg(test)]
 /// Coalesce compressed output before serializing writes into the final file.
 /// Each worker records only its own extents; no second archive-sized copy exists.
 struct ExtentWriter<'a, 'b> {
     output: &'a Mutex<&'b mut fs::File>,
     extents: Vec<(u64, u64)>,
 }
+#[cfg(test)]
 impl Write for ExtentWriter<'_, '_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let mut output = self
@@ -380,6 +387,25 @@ pub(super) fn unpack(
     Ok(())
 }
 
+/// Write a v2 sharded snapshot, as releases before content-addressed storage did.
+#[cfg(test)]
+pub(super) fn save_fixture(root: &Path, store: &Store, key: &str, paths: &[PathBuf]) -> Result<()> {
+    let mut files = BTreeSet::new();
+    for path in paths {
+        collect(root, path, &mut files)?;
+    }
+    let manifest = Manifest {
+        version: 2,
+        key: key.into(),
+        paths: paths.to_vec(),
+        files: map_files(&files, |path| file_state(&root.join(path)))?,
+    };
+    let mut archive = tempfile::NamedTempFile::new()?;
+    save(root, archive.as_file_mut(), manifest, true)?;
+    transfer(root, store, key, true, archive.path(), false, 0)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,7 +428,7 @@ mod tests {
         }
         fs::create_dir(consumer.path().join("dist"))?;
         fs::write(consumer.path().join("dist/original"), "retained")?;
-        super::super::save(producer.path(), &store, "malformed", &["dist".into()], None)?;
+        save_fixture(producer.path(), &store, "malformed", &["dist".into()])?;
         let object = objects
             .path()
             .join(format!("{}.tar", object_key("malformed")?));
@@ -499,7 +525,35 @@ mod tests {
     }
 
     #[test]
-    fn restores_legacy_snapshots_without_overwriting_their_object() -> Result<()> {
+    fn restores_sharded_v2_snapshots_saved_before_content_addressing() -> Result<()> {
+        let producer = tempfile::tempdir()?;
+        let consumer = tempfile::tempdir()?;
+        let objects = tempfile::tempdir()?;
+        let store = Store {
+            directory: Some(objects.path().to_owned()),
+            s3: None,
+        };
+        fs::create_dir_all(producer.path().join("target/empty"))?;
+        fs::write(producer.path().join("target/unit"), "sharded")?;
+        save_fixture(producer.path(), &store, "v2", &["target".into()])?;
+        fs::create_dir(consumer.path().join("target"))?;
+        fs::write(consumer.path().join("target/stale"), "stale")?;
+        restore(
+            consumer.path(),
+            &store,
+            &["v2".into()],
+            &["target".into()],
+            true,
+            0,
+        )?;
+        assert_eq!(fs::read(consumer.path().join("target/unit"))?, b"sharded");
+        assert!(consumer.path().join("target/empty").is_dir());
+        assert!(!consumer.path().join("target/stale").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restores_legacy_snapshots_and_removes_them_when_saving_the_new_format() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("dist/empty"))?;
         fs::write(root.path().join("dist/output"), "legacy")?;
@@ -527,7 +581,6 @@ mod tests {
         archive.append_data(&mut header, MANIFEST, &bytes[..])?;
         archive.append_dir_all("dist", root.path().join("dist"))?;
         archive.into_inner()?.finish()?;
-        let legacy_bytes = fs::read(&object)?;
         fs::remove_dir_all(root.path().join("dist"))?;
         assert!(
             restore(
@@ -549,7 +602,9 @@ mod tests {
             &["dist".into()],
             None,
         )?;
-        assert_eq!(fs::read(&object)?, legacy_bytes);
+        // Older releases read only archives, so the new save removes this one
+        // rather than leave them a stale snapshot of the same key.
+        assert!(!object.exists());
         fs::remove_dir_all(root.path().join("dist"))?;
         restore(
             root.path(),

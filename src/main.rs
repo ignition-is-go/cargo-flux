@@ -75,6 +75,17 @@ fn main() -> Result<()> {
                 };
                 println!("{}", plugins::cache_key(plugin, &root, scope, &packages)?);
             }
+            cli::StorageCommand::Gc {
+                max_age_days,
+                grace_hours,
+                dry_run,
+            } => storage::gc(
+                &root,
+                tasks.cache_store(),
+                *max_age_days,
+                *grace_hours,
+                *dry_run,
+            )?,
             cli::StorageCommand::Sources {
                 path,
                 restore,
