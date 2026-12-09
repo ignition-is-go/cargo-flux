@@ -242,15 +242,29 @@ fn compiler_snapshots_discard_obsolete_graphs_and_keep_both_feature_variants_war
                 .env("CARGO_HOME", &home),
         );
         fs::remove_dir_all(root.join("target")).unwrap();
-        let mut restore = match (&compatibility_binary, version) {
-            (Some(binary), 2) => {
-                let mut command = Command::new(binary);
-                command.arg("--root").arg(&root);
-                command
-            }
-            _ => flux(&root, &[]),
-        };
-        success(restore.args([
+        if let (Some(binary), 2) = (&compatibility_binary, version) {
+            // The previous release cannot read the new snapshot format. It must
+            // miss rather than restore the archive it saved for this key earlier.
+            let output = Command::new(binary)
+                .arg("--root")
+                .arg(&root)
+                .args([
+                    "storage",
+                    "restore",
+                    "--key",
+                    "compiler",
+                    "--path",
+                    "target",
+                    "--required",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !output.status.success(),
+                "an older release restored a stale archive for a re-saved key"
+            );
+        }
+        success(flux(&root, &[]).args([
             "storage",
             "restore",
             "--key",

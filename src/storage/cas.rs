@@ -432,6 +432,11 @@ pub(super) fn save(
         let _ = fs::remove_file(reference_file(root, paths)?);
         anyhow::bail!("a stored pack was garbage-collected during this save; save again");
     }
+    // Older releases read only the archive formats. Remove this key's archives
+    // so they miss instead of restoring a stale snapshot of the same key.
+    let archive = format!("{}.tar", object_key(key)?);
+    remote.delete(&archive)?;
+    remote.delete(&archive.replacen("objects/v2/", "objects/", 1))?;
     for (path, local) in locals {
         hashes.record(path, local.stamp, local.digest);
     }
