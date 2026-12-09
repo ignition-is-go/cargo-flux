@@ -25,6 +25,9 @@ const RANGE_GAP: u64 = 1024 * 1024;
 /// Compressed bytes held in memory while restoring.
 const FETCH_BYTES: u64 = 256 * 1024 * 1024;
 const ZERO_BLOCK: usize = 4096;
+/// Bound on a pack an untrusted manifest may point into.
+const MAX_PACK: u64 = 1 << 40;
+const MAX_MANIFEST: u64 = 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
@@ -394,7 +397,22 @@ pub(super) fn save(
     };
     let manifest = zstd::encode_all(&serde_json::to_vec(&snapshot)?[..], 3)?;
     eprintln!("storage uploading {} byte manifest", manifest.len());
-    remote.put(&manifest_name(key)?, manifest)?;
+    let name = manifest_name(key)?;
+    remote.put(&name, manifest)?;
+    // A concurrent `storage gc` may have deleted a reused pack after it was
+    // checked. Withdraw the manifest rather than publish a broken snapshot.
+    let reused = snapshot
+        .files
+        .values()
+        .map(|entry| pack_name(&entry.blob.pack))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if remote.exists(&reused)?.contains(&false) {
+        remote.delete(&name)?;
+        let _ = fs::remove_file(reference_file(root, paths)?);
+        anyhow::bail!("a stored pack was garbage-collected during this save; save again");
+    }
     for (path, local) in locals {
         hashes.record(path, local.stamp, local.digest);
     }
@@ -423,7 +441,14 @@ pub(super) fn fetch(root: &Path, store: &Store, key: &str) -> Result<Option<Snap
         bytes.len() as u64 <= 64 * 1024 * 1024,
         "oversized storage manifest"
     );
-    let json = zstd::decode_all(&bytes[..])?;
+    let mut json = Vec::new();
+    zstd::stream::Decoder::new(&bytes[..])?
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut json)?;
+    ensure!(
+        json.len() as u64 <= MAX_MANIFEST,
+        "oversized storage manifest"
+    );
     #[derive(Deserialize)]
     struct Format {
         version: u32,
@@ -451,6 +476,15 @@ fn validate(snapshot: &Snapshot, key: &str, paths: &[PathBuf]) -> Result<()> {
         ensure!(
             entry.digest.len() == 64 && is_hex(&entry.digest) && is_hex(&entry.blob.pack),
             "invalid storage digest"
+        );
+        ensure!(
+            entry
+                .blob
+                .offset
+                .checked_add(entry.blob.length)
+                .is_some_and(|end| end < MAX_PACK)
+                && entry.blob.length > 0,
+            "invalid storage blob range"
         );
         let mut parent = file.parent();
         while let Some(directory) = parent.filter(|p| !p.as_os_str().is_empty()) {

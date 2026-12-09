@@ -392,10 +392,22 @@ pub fn restore(
     ensure!(!keys.is_empty(), "declare at least one storage key");
     for key in keys {
         let attempt = (|| -> Result<bool> {
-            if let Some(snapshot) = cas::fetch(root, store, key)? {
-                cas::restore(root, store, snapshot, key, paths, reserve)?;
-                println!("storage hit: {key}");
-                return Ok(true);
+            // An unusable content-addressed snapshot may still have an older
+            // archive under the same key.
+            match cas::fetch(root, store, key).and_then(|found| {
+                found
+                    .map(|snapshot| cas::restore(root, store, snapshot, key, paths, reserve))
+                    .transpose()
+            }) {
+                Ok(Some(())) => {
+                    println!("storage hit: {key}");
+                    return Ok(true);
+                }
+                Ok(None) => (),
+                Err(error) if error.downcast_ref::<cas::Unusable>().is_some() => {
+                    eprintln!("storage skipped snapshot: {error}");
+                }
+                Err(error) => return Err(error),
             }
             let temporary = tempfile::NamedTempFile::new()?;
             let started = std::time::Instant::now();

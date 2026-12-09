@@ -143,6 +143,7 @@ pub enum StorageCommand {
     /// Delete snapshot manifests older than --max-age-days, then packs that no
     /// remaining manifest references and that have been unreferenced for
     /// --grace-hours. Run it on a schedule; nothing else bounds pack growth.
+    /// Archives saved by earlier releases under objects/v2/ are left alone.
     Gc {
         #[arg(long)]
         max_age_days: Option<u64>,
