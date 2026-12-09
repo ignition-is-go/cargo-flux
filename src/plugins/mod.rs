@@ -1,4 +1,4 @@
-mod cargo;
+pub(crate) mod cargo;
 mod cmake;
 mod npm;
 mod uv;
@@ -112,6 +112,7 @@ pub(crate) fn batch_execution_units(
     group: Vec<ResolvedTask>,
     tasks: &TaskRegistry,
     root: &Path,
+    coverage: &cargo::BatchCoverage,
 ) -> Result<Vec<ExecutionUnit>> {
     let mut units = Vec::new();
     let mut cargo_group = Vec::new();
@@ -123,7 +124,12 @@ pub(crate) fn batch_execution_units(
         }
     }
 
-    units.extend(cargo::batch_execution_units(cargo_group, tasks, root)?);
+    units.extend(cargo::batch_execution_units(
+        cargo_group,
+        tasks,
+        root,
+        coverage,
+    )?);
     units.sort_by_key(|left| left.sort_key());
     Ok(units)
 }
@@ -136,6 +142,7 @@ pub(crate) fn batch_execution_plan(
     plan: crate::graph::TaskExecutionPlan,
     tasks: &TaskRegistry,
     root: &Path,
+    coverage: &cargo::BatchCoverage,
 ) -> Result<Vec<ExecutionUnit>> {
     let mut pending = (0..plan.tasks.len()).collect::<BTreeSet<_>>();
     let mut completed = BTreeSet::new();
@@ -183,7 +190,7 @@ pub(crate) fn batch_execution_plan(
             .iter()
             .map(|index| plan.tasks[*index].clone())
             .collect();
-        units.extend(batch_execution_units(group, tasks, root)?);
+        units.extend(batch_execution_units(group, tasks, root, coverage)?);
         for index in cohort {
             pending.remove(&index);
             completed.insert(index);

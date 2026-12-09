@@ -356,6 +356,7 @@ pub(crate) fn batch_execution_units(
     group: Vec<ResolvedTask>,
     tasks: &TaskRegistry,
     root: &Path,
+    coverage: &BatchCoverage,
 ) -> Result<Vec<ExecutionUnit>> {
     let mut units = Vec::new();
     let mut pending_batches =
@@ -401,7 +402,14 @@ pub(crate) fn batch_execution_units(
 
         units.push(ExecutionUnit::Batch(BatchedExecution {
             task_name: task_name.clone(),
-            command: TaskCommand::Argv(batch_command_for_packages(command, &package_names, scope)),
+            command: TaskCommand::Argv(batch_command_for_packages(
+                command,
+                &package_names,
+                coverage
+                    .get(&task_name)
+                    .map_or(&package_names, |covered| covered),
+                scope,
+            )),
             package_names: package_names.clone(),
             explicitly_opted_in,
             display_label: render_batch_label(&task_name, &package_names, true),
@@ -428,30 +436,55 @@ fn cargo_batch_command(command: &TaskCommand) -> Option<Vec<String>> {
 fn batch_command_for_packages(
     mut command: Vec<String>,
     package_names: &[String],
+    covered: &[String],
     scope: BatchScope,
 ) -> Vec<String> {
     let insertion_index = command
         .iter()
         .position(|argument| argument == "--")
         .unwrap_or(command.len());
-    let package_arguments = match scope {
-        BatchScope::Packages => package_names
-            .iter()
-            .flat_map(|package_name| ["-p".to_string(), package_name.clone()])
-            .collect(),
-        BatchScope::Workspace => vec!["--workspace".to_string()],
-        BatchScope::Nextest => vec![
-            "--workspace".to_string(),
-            "-E".to_string(),
+    let named = match scope {
+        BatchScope::Packages => package_names,
+        BatchScope::Coverage | BatchScope::Nextest => covered,
+    };
+    let mut package_arguments: Vec<String> = named
+        .iter()
+        .flat_map(|package_name| ["-p".to_string(), package_name.clone()])
+        .collect();
+    if scope == BatchScope::Nextest {
+        package_arguments.push("-E".to_string());
+        package_arguments.push(
             package_names
                 .iter()
                 .map(|package_name| format!("package(={package_name})"))
                 .collect::<Vec<_>>()
                 .join(" | "),
-        ],
-    };
+        );
+    }
     command.splice(insertion_index..insertion_index, package_arguments);
     command
+}
+
+/// Cargo package names each task covers without an affected filter, for the
+/// coverage batch scopes.
+pub(crate) type BatchCoverage = BTreeMap<String, Vec<String>>;
+
+pub(crate) fn batch_coverage(tasks: &[ResolvedTask]) -> BatchCoverage {
+    let mut coverage = BatchCoverage::new();
+    for task in tasks
+        .iter()
+        .filter(|task| task.ecosystem == Ecosystem::Cargo)
+    {
+        coverage
+            .entry(task.task_name.clone())
+            .or_default()
+            .push(task.package_name.clone());
+    }
+    for names in coverage.values_mut() {
+        names.sort();
+        names.dedup();
+    }
+    coverage
 }
 
 fn render_batch_label(task_name: &str, package_names: &[String], use_color: bool) -> String {

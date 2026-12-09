@@ -937,7 +937,7 @@ recompiles them and everything above them.
 ```toml
 [tasks.check]
 workspace_batchable = true
-batch_scope = "workspace"
+batch_scope = "coverage"
 cargo = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
 
 [tasks.test]
@@ -946,16 +946,16 @@ batch_scope = "nextest"
 cargo = ["cargo", "nextest", "run"]
 ```
 
-- `packages` (default): `-p a -p b`.
-- `workspace`: `--workspace`. Suits commands whose unchanged packages are fresh
-  from a restored snapshot, such as `check` and `clippy`: only changed packages
-  and their dependents do work.
-- `nextest`: `--workspace -E 'package(=a) | package(=b)'`. Builds the whole
-  workspace's test binaries, mostly from the snapshot, and runs only the
-  selected packages' tests.
+- `packages` (default): `-p` for each affected package.
+- `coverage`: `-p` for every package the task covers without `--affected`.
+  Suits commands whose unchanged packages are fresh from a restored snapshot,
+  such as `check` and `clippy`: only changed packages and their dependents do
+  work.
+- `nextest`: the same `-p` list, plus `-E 'package(=a) | package(=b)'` so
+  cargo-nextest builds every covered test binary, mostly from the snapshot,
+  and runs only the affected packages' tests.
 
-The task still runs only when its selection has packages, and with either
-workspace scope a single selected package also runs from the workspace root.
+The task still runs only when the affected selection has packages.
 
 ### `ecosystem_depends_on`
 

@@ -638,21 +638,24 @@ pub struct PackageSelection {
 /// How a batched Cargo task names the packages it covers.
 ///
 /// Cargo resolves dependency features from the packages a command names, so
-/// `-p` with a subset can build shared dependencies with fewer features than
-/// the whole workspace does. Those are different compiler units: a snapshot
-/// built for the workspace cannot serve them. The workspace modes keep feature
-/// resolution identical on every run and select work another way.
+/// `-p` with only the affected subset can build shared dependencies with fewer
+/// features than a full run does. Those are different compiler units: a
+/// snapshot built by a full run cannot serve them, and they recompile together
+/// with everything above them. The coverage modes always name every package
+/// the task covers without an affected filter, so feature resolution is the
+/// same on every run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BatchScope {
-    /// `-p a -p b`.
+    /// `-p` for each affected package.
     #[default]
     Packages,
-    /// `--workspace`: for commands where unchanged packages are fresh, such
-    /// as `check` and `clippy`.
-    Workspace,
-    /// `--workspace -E 'package(=a) | package(=b)'`: build everything, run
-    /// only the selected packages' tests with cargo-nextest.
+    /// `-p` for every package the task covers. Suits commands whose unchanged
+    /// packages are fresh from a restored snapshot, such as `check` and
+    /// `clippy`.
+    Coverage,
+    /// `-p` for every covered package, plus `-E 'package(=a) | ...'` so
+    /// cargo-nextest runs only the affected packages' tests.
     Nextest,
 }
 

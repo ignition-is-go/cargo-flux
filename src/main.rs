@@ -411,6 +411,27 @@ fn main() -> Result<()> {
                     }
                     let plan =
                         task_execution_plan_with_scope(&graph, &tasks, &task, affected_packages)?;
+                    let coverage = match &affected {
+                        Some(_) if affected_base.is_some() => {
+                            let covered = calculate_affected_scope(
+                                &root,
+                                &graph,
+                                &tasks,
+                                None,
+                                selection.as_deref().or(tasks.task_selection(&task)?),
+                            )?;
+                            crate::plugins::cargo::batch_coverage(
+                                &task_execution_plan_with_scope(
+                                    &graph,
+                                    &tasks,
+                                    &task,
+                                    covered.as_ref().map(|scope| &scope.packages),
+                                )?
+                                .tasks,
+                            )
+                        }
+                        _ => crate::plugins::cargo::batch_coverage(&plan.tasks),
+                    };
                     let total_tasks = root_plan.len() + plan.tasks.len();
                     if cache_hit_required && total_tasks > 0 {
                         anyhow::ensure!(
@@ -442,7 +463,7 @@ fn main() -> Result<()> {
 
                     let target_skipped = has_skipped_root_dependency(&root_outcomes);
                     if !target_skipped {
-                        for unit in batch_execution_plan(plan, &tasks, &root)? {
+                        for unit in batch_execution_plan(plan, &tasks, &root, &coverage)? {
                             let count = unit.task_count();
                             started += count;
                             println!(
@@ -1255,7 +1276,8 @@ cargo = ["cargo", "check"]
         let a = cargo_resolved_task("a", true);
         let b = cargo_resolved_task("b", false);
 
-        let units = batch_execution_units(vec![a, b], &registry, &root).expect("batch units");
+        let units = batch_execution_units(vec![a, b], &registry, &root, &Default::default())
+            .expect("batch units");
         assert_eq!(units.len(), 1);
         match &units[0] {
             ExecutionUnit::Batch(batch) => {
@@ -1281,7 +1303,12 @@ cargo = ["cargo", "check"]
         }
     }
 
-    fn batch_command(scope: &str, argv: &[&str], packages: &[&str]) -> Vec<String> {
+    fn batch_command(
+        scope: &str,
+        argv: &[&str],
+        packages: &[&str],
+        covered: &[&str],
+    ) -> Vec<String> {
         let root = temp_dir(&format!("batch-scope-{scope}-{}", packages.join("-")));
         fs::write(
             root.join("flux.toml"),
@@ -1296,7 +1323,11 @@ cargo = ["cargo", "check"]
                 ..cargo_resolved_task(package, true)
             })
             .collect();
-        let units = batch_execution_units(tasks, &registry, &root).expect("batch units");
+        let coverage = BTreeMap::from([(
+            "check".to_string(),
+            covered.iter().map(ToString::to_string).collect(),
+        )]);
+        let units = batch_execution_units(tasks, &registry, &root, &coverage).expect("batch units");
         let [ExecutionUnit::Batch(batch)] = units.as_slice() else {
             panic!("expected one cargo batch");
         };
@@ -1307,23 +1338,41 @@ cargo = ["cargo", "check"]
     }
 
     #[test]
-    fn workspace_scope_keeps_whole_workspace_feature_resolution() {
+    fn coverage_scope_names_every_covered_package_not_just_affected_ones() {
         let clippy = ["cargo", "clippy", "--", "-D", "warnings"];
-        let expected = ["cargo", "clippy", "--workspace", "--", "-D", "warnings"];
-        assert_eq!(batch_command("workspace", &clippy, &["a", "b"]), expected);
-        // A single affected package must not fall back to a package-scoped build.
-        assert_eq!(batch_command("workspace", &clippy, &["a"]), expected);
+        let expected = [
+            "cargo", "clippy", "-p", "a", "-p", "b", "-p", "c", "--", "-D", "warnings",
+        ];
+        assert_eq!(
+            batch_command("coverage", &clippy, &["a", "b"], &["a", "b", "c"]),
+            expected
+        );
+        // A single affected package still builds with the full feature set.
+        assert_eq!(
+            batch_command("coverage", &clippy, &["a"], &["a", "b", "c"]),
+            expected
+        );
     }
 
     #[test]
-    fn nextest_scope_builds_the_workspace_and_filters_tests_to_selected_packages() {
+    fn nextest_scope_builds_covered_packages_and_runs_affected_tests() {
         assert_eq!(
-            batch_command("nextest", &["cargo", "nextest", "run"], &["a", "b"]),
+            batch_command(
+                "nextest",
+                &["cargo", "nextest", "run"],
+                &["a", "b"],
+                &["a", "b", "c"]
+            ),
             [
                 "cargo",
                 "nextest",
                 "run",
-                "--workspace",
+                "-p",
+                "a",
+                "-p",
+                "b",
+                "-p",
+                "c",
                 "-E",
                 "package(=a) | package(=b)"
             ]
@@ -1356,7 +1405,8 @@ cargo = ["cargo", "check"]
             .task_execution_plan(&registry, "check")
             .expect("materialize plan");
 
-        let units = batch_execution_plan(plan, &registry, &root).expect("schedule plan");
+        let units = batch_execution_plan(plan, &registry, &root, &Default::default())
+            .expect("schedule plan");
         assert_eq!(units.len(), 1);
         let ExecutionUnit::Batch(batch) = &units[0] else {
             panic!("expected one cross-layer Cargo batch");
@@ -1390,7 +1440,8 @@ bun = ["bun", "test"]
             absorbable_prerequisites: vec![Default::default(); 3],
         };
 
-        let units = batch_execution_plan(plan, &registry, &root).expect("schedule plan");
+        let units = batch_execution_plan(plan, &registry, &root, &Default::default())
+            .expect("schedule plan");
         assert_eq!(units.len(), 3);
         assert!(matches!(&units[0], ExecutionUnit::Single(task) if task.package_name == "core"));
         assert!(matches!(&units[1], ExecutionUnit::Single(task) if task.package_name == "sdk"));
@@ -1420,7 +1471,8 @@ cargo = ["cargo", "test", "--", "--nocapture"]
             ]);
         }
 
-        let units = batch_execution_units(vec![a, b], &registry, &root).expect("batch units");
+        let units = batch_execution_units(vec![a, b], &registry, &root, &Default::default())
+            .expect("batch units");
         let ExecutionUnit::Batch(batch) = &units[0] else {
             panic!("expected Cargo batch");
         };
@@ -1459,7 +1511,8 @@ cargo = ["cargo", "check"]
         b.variables
             .insert("PROFILE".to_string(), "slow".to_string());
 
-        let units = batch_execution_units(vec![a, b], &registry, &root).expect("batch units");
+        let units = batch_execution_units(vec![a, b], &registry, &root, &Default::default())
+            .expect("batch units");
         assert_eq!(units.len(), 2);
         assert!(
             units
@@ -1488,7 +1541,8 @@ cargo = ["cargo", "check"]
                 .insert("PROFILE".to_string(), "fast".to_string());
         }
 
-        let units = batch_execution_units(vec![a, b], &registry, &root).expect("batch units");
+        let units = batch_execution_units(vec![a, b], &registry, &root, &Default::default())
+            .expect("batch units");
         let ExecutionUnit::Batch(batch) = &units[0] else {
             panic!("expected Cargo batch");
         };
