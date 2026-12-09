@@ -2,7 +2,7 @@ use crate::manifest::{
     BridgeTarget, Ecosystem, PackageId, RawPackage, TaskOptIn, WarnedDependencyRef,
 };
 use crate::plugins::{BatchedExecution, ExecutionUnit, ManifestPlugin, expand_workspace_members};
-use crate::tasks::{ResolvedTask, TaskCommand, TaskRegistry};
+use crate::tasks::{BatchScope, ResolvedTask, TaskCommand, TaskRegistry};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,7 +380,8 @@ pub(crate) fn batch_execution_units(
 
     for ((task_name, command, variables), mut resolved_group) in pending_batches {
         resolved_group.sort_by(|left, right| left.package_name.cmp(&right.package_name));
-        if resolved_group.len() == 1 {
+        let scope = tasks.batch_scope(&task_name)?;
+        if resolved_group.len() == 1 && scope == BatchScope::Packages {
             units.push(ExecutionUnit::Single(
                 resolved_group
                     .into_iter()
@@ -400,7 +401,7 @@ pub(crate) fn batch_execution_units(
 
         units.push(ExecutionUnit::Batch(BatchedExecution {
             task_name: task_name.clone(),
-            command: TaskCommand::Argv(batch_command_for_packages(command, &package_names)),
+            command: TaskCommand::Argv(batch_command_for_packages(command, &package_names, scope)),
             package_names: package_names.clone(),
             explicitly_opted_in,
             display_label: render_batch_label(&task_name, &package_names, true),
@@ -424,14 +425,31 @@ fn cargo_batch_command(command: &TaskCommand) -> Option<Vec<String>> {
     })
 }
 
-fn batch_command_for_packages(mut command: Vec<String>, package_names: &[String]) -> Vec<String> {
+fn batch_command_for_packages(
+    mut command: Vec<String>,
+    package_names: &[String],
+    scope: BatchScope,
+) -> Vec<String> {
     let insertion_index = command
         .iter()
         .position(|argument| argument == "--")
         .unwrap_or(command.len());
-    let package_arguments = package_names
-        .iter()
-        .flat_map(|package_name| ["-p".to_string(), package_name.clone()]);
+    let package_arguments = match scope {
+        BatchScope::Packages => package_names
+            .iter()
+            .flat_map(|package_name| ["-p".to_string(), package_name.clone()])
+            .collect(),
+        BatchScope::Workspace => vec!["--workspace".to_string()],
+        BatchScope::Nextest => vec![
+            "--workspace".to_string(),
+            "-E".to_string(),
+            package_names
+                .iter()
+                .map(|package_name| format!("package(={package_name})"))
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ],
+    };
     command.splice(insertion_index..insertion_index, package_arguments);
     command
 }

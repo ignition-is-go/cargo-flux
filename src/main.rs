@@ -1281,6 +1281,55 @@ cargo = ["cargo", "check"]
         }
     }
 
+    fn batch_command(scope: &str, argv: &[&str], packages: &[&str]) -> Vec<String> {
+        let root = temp_dir(&format!("batch-scope-{scope}-{}", packages.join("-")));
+        fs::write(
+            root.join("flux.toml"),
+            format!("[tasks.check]\nworkspace_batchable = true\nbatch_scope = \"{scope}\"\ncargo = [\"cargo\"]\n"),
+        )
+        .expect("write config");
+        let registry = TaskRegistry::load(&root).expect("load registry");
+        let tasks = packages
+            .iter()
+            .map(|package| ResolvedTask {
+                command: TaskCommand::Argv(argv.iter().map(ToString::to_string).collect()),
+                ..cargo_resolved_task(package, true)
+            })
+            .collect();
+        let units = batch_execution_units(tasks, &registry, &root).expect("batch units");
+        let [ExecutionUnit::Batch(batch)] = units.as_slice() else {
+            panic!("expected one cargo batch");
+        };
+        let TaskCommand::Argv(command) = &batch.command else {
+            panic!("expected argv command");
+        };
+        command.clone()
+    }
+
+    #[test]
+    fn workspace_scope_keeps_whole_workspace_feature_resolution() {
+        let clippy = ["cargo", "clippy", "--", "-D", "warnings"];
+        let expected = ["cargo", "clippy", "--workspace", "--", "-D", "warnings"];
+        assert_eq!(batch_command("workspace", &clippy, &["a", "b"]), expected);
+        // A single affected package must not fall back to a package-scoped build.
+        assert_eq!(batch_command("workspace", &clippy, &["a"]), expected);
+    }
+
+    #[test]
+    fn nextest_scope_builds_the_workspace_and_filters_tests_to_selected_packages() {
+        assert_eq!(
+            batch_command("nextest", &["cargo", "nextest", "run"], &["a", "b"]),
+            [
+                "cargo",
+                "nextest",
+                "run",
+                "--workspace",
+                "-E",
+                "package(=a) | package(=b)"
+            ]
+        );
+    }
+
     #[test]
     fn batches_compatible_cargo_tasks_across_dependency_layers() {
         let root = temp_dir("cross-layer-cargo-batch");

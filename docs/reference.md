@@ -923,6 +923,40 @@ Today this is implemented for Cargo commands. When multiple Cargo packages have 
 
 This is an execution optimization only. The dependency graph, task availability rules, failure policy, and plan output still operate on package-task nodes. Batched Cargo commands run from the workspace root; unbatched commands retain their package working directory.
 
+### `batch_scope`
+
+A batched Cargo command names its packages with `-p` by default. Cargo resolves
+dependency features from the packages a command names, so a subset (for example
+the packages an affected run selects) can build shared dependencies with fewer
+features than the whole workspace does. Those are different compiler units, and
+a compiler snapshot built for the whole workspace cannot serve them: the subset
+recompiles them and everything above them.
+
+`batch_scope` keeps feature resolution identical on every run:
+
+```toml
+[tasks.check]
+workspace_batchable = true
+batch_scope = "workspace"
+cargo = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+
+[tasks.test]
+workspace_batchable = true
+batch_scope = "nextest"
+cargo = ["cargo", "nextest", "run"]
+```
+
+- `packages` (default): `-p a -p b`.
+- `workspace`: `--workspace`. Suits commands whose unchanged packages are fresh
+  from a restored snapshot, such as `check` and `clippy`: only changed packages
+  and their dependents do work.
+- `nextest`: `--workspace -E 'package(=a) | package(=b)'`. Builds the whole
+  workspace's test binaries, mostly from the snapshot, and runs only the
+  selected packages' tests.
+
+The task still runs only when its selection has packages, and with either
+workspace scope a single selected package also runs from the workspace root.
+
 ### `ecosystem_depends_on`
 
 Tasks can also declare ecosystem-scoped dependency searches.

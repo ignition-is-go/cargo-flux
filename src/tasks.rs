@@ -358,6 +358,14 @@ impl TaskRegistry {
         Ok(task.workspace_batchable)
     }
 
+    pub fn batch_scope(&self, task_name: &str) -> Result<BatchScope> {
+        let task = self
+            .tasks
+            .get(task_name)
+            .ok_or_else(|| anyhow!("task `{task_name}` is not defined in flux.toml"))?;
+        Ok(task.batch_scope)
+    }
+
     pub fn autoapply_mode(&self, task_name: &str) -> Result<AutoApply> {
         let task = self
             .tasks
@@ -627,6 +635,27 @@ pub struct PackageSelection {
     pub bridges: bool,
 }
 
+/// How a batched Cargo task names the packages it covers.
+///
+/// Cargo resolves dependency features from the packages a command names, so
+/// `-p` with a subset can build shared dependencies with fewer features than
+/// the whole workspace does. Those are different compiler units: a snapshot
+/// built for the workspace cannot serve them. The workspace modes keep feature
+/// resolution identical on every run and select work another way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BatchScope {
+    /// `-p a -p b`.
+    #[default]
+    Packages,
+    /// `--workspace`: for commands where unchanged packages are fresh, such
+    /// as `check` and `clippy`.
+    Workspace,
+    /// `--workspace -E 'package(=a) | package(=b)'`: build everything, run
+    /// only the selected packages' tests with cargo-nextest.
+    Nextest,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskDefinition {
@@ -645,6 +674,8 @@ struct TaskDefinition {
     include_dev_dependencies: bool,
     #[serde(default)]
     workspace_batchable: bool,
+    #[serde(default)]
+    batch_scope: BatchScope,
     #[serde(default)]
     variables: Vec<String>,
     /// Command executed once from the workspace root.
