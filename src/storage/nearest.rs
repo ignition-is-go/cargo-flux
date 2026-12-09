@@ -110,12 +110,19 @@ impl Lineage {
 
     /// Remember which key was restored, so a save of the same tree can be
     /// skipped: that snapshot is already stored.
-    pub fn record_restore(&self, root: &Path, hit: Option<&str>) -> Result<()> {
+    /// Remember which snapshot was restored and the state of `paths` right
+    /// after, so a save can tell whether the run added anything.
+    pub fn record_restore<P: AsRef<Path>>(
+        &self,
+        root: &Path,
+        hit: Option<&str>,
+        paths: &[P],
+    ) -> Result<()> {
         let marker = self.marker(root);
         match hit {
             Some(hit) => {
                 fs::create_dir_all(marker.parent().context("marker parent")?)?;
-                fs::write(marker, hit)?;
+                fs::write(marker, format!("{hit}\n{}", contents_digest(root, paths)?))?;
             }
             None => match fs::remove_file(marker) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -127,14 +134,57 @@ impl Lineage {
         Ok(())
     }
 
-    pub fn restored_exactly(&self, root: &Path) -> bool {
-        fs::read_to_string(self.marker(root)).is_ok_and(|hit| hit == self.key())
+    /// True when this tree's snapshot was restored and `paths` have not
+    /// changed since: saving would upload the same snapshot again. A run that
+    /// built anything new, such as another profile, still saves.
+    pub fn restored_unchanged<P: AsRef<Path>>(&self, root: &Path, paths: &[P]) -> Result<bool> {
+        let Ok(marker) = fs::read_to_string(self.marker(root)) else {
+            return Ok(false);
+        };
+        let Some((hit, digest)) = marker.split_once('\n') else {
+            return Ok(false);
+        };
+        Ok(hit == self.key() && digest == contents_digest(root, paths)?)
     }
 
     fn marker(&self, root: &Path) -> PathBuf {
         root.join(".flux/storage/nearest")
             .join(format!("{:x}", Sha256::digest(self.prefix.as_bytes())))
     }
+}
+
+/// Digest of every file's path and size under `paths`. On an exactly restored
+/// tree, anything Cargo newly builds (another profile, other features) is a
+/// new unit with new paths. Modification times are left out because no-op
+/// builds rewrite some outputs, such as uplifted `.d` files, unchanged.
+/// Cargo's cache of `rustc -vV`; clippy and rustc each rewrite it with their
+/// own output, so it changes without anything being built.
+const RUSTC_INFO: &str = ".rustc_info.json";
+
+fn contents_digest<P: AsRef<Path>>(root: &Path, paths: &[P]) -> Result<String> {
+    let mut entries = Vec::new();
+    let mut pending: Vec<PathBuf> = paths.iter().map(|path| root.join(path)).collect();
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("stat {}", path.display())),
+        };
+        if metadata.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        } else if path.file_name() != Some(RUSTC_INFO.as_ref()) {
+            entries.push(format!("{}\0{}", path.display(), metadata.len()));
+        }
+    }
+    entries.sort_unstable();
+    let mut digest = Sha256::new();
+    for entry in entries {
+        digest.update(entry.as_bytes());
+        digest.update(b"\n");
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn is_object_id(text: &str) -> bool {

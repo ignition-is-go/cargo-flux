@@ -373,7 +373,7 @@ and source identities. Storage operations never skip build/check/test commands.
 With `--nearest PREFIX`, keys are `PREFIX/tree/<git tree>` instead:
 restore tries `HEAD`'s tree, the tree the `--lane` last saved, then up to
 `--depth` ancestor trees, and save skips the upload when restore hit the same
-tree. See the README section on keying snapshots by source tree.
+tree and the saved paths have not gained, lost or resized a file since. See the README section on keying snapshots by source tree.
 Archives preserve executable modes, sparse holes and exact file timestamps;
 contents are verified in staging before existing outputs are replaced.
 

@@ -354,8 +354,10 @@ before tree keys.
 - A pull request checked out as a merge commit gets a new commit whenever its
   base moves. Use a lane per pull request (for example `pr-123`) so its next
   run still finds its previous snapshot.
-- When restore hit this exact tree, save skips the upload, because the stored
-  snapshot already matches. It still points the lane at the tree.
+- When restore hit this exact tree and the saved paths still hold the same
+  files at the same sizes, save skips the upload, because the stored snapshot
+  already matches. A run that built anything new on that tree, such as another
+  profile, saves it. Either way it points the lane at the tree.
 
 The repository needs enough history to walk; use a full or deep clone in CI.
 

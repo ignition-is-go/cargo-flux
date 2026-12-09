@@ -115,7 +115,7 @@ fn main() -> Result<()> {
                 if let Some(prefix) = nearest {
                     let lineage =
                         storage::nearest::Lineage::of_head(&root, prefix, lane.as_deref())?;
-                    if lineage.restored_exactly(&root) {
+                    if lineage.restored_unchanged(&root, paths)? {
                         println!(
                             "storage skipped save: {} was restored unchanged",
                             lineage.key()
@@ -181,7 +181,7 @@ fn main() -> Result<()> {
                     *reserve_bytes,
                 )?;
                 if let Some(lineage) = &lineage {
-                    lineage.record_restore(&root, hit.as_deref())?;
+                    lineage.record_restore(&root, hit.as_deref(), paths)?;
                 }
             }
         }
