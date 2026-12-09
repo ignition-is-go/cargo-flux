@@ -390,6 +390,7 @@ pub fn restore(
 ) -> Result<Option<String>> {
     validate_paths(paths)?;
     ensure!(!keys.is_empty(), "declare at least one storage key");
+    cas::discard_interrupted(root)?;
     for key in keys {
         let attempt = (|| -> Result<bool> {
             // An unusable content-addressed snapshot may still have an older

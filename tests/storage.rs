@@ -881,3 +881,220 @@ fn gc_deletes_only_packs_unreferenced_for_the_grace_period() {
 fn zstd_decode(bytes: &[u8]) -> String {
     String::from_utf8(zstd::decode_all(bytes).unwrap()).unwrap()
 }
+
+fn flux_fails(root: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-flux"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!output.status.success(), "unexpectedly succeeded: {stderr}");
+    stderr
+}
+
+fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut bytes = Vec::with_capacity(length);
+    while bytes.len() < length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate(length);
+    bytes
+}
+
+#[test]
+fn saves_reupload_blobs_whose_packs_gc_has_marked_for_deletion() {
+    let source = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    fs::write(
+        source.path().join("flux.toml"),
+        store_config(objects.path()),
+    )
+    .unwrap();
+    fs::create_dir(source.path().join("dist")).unwrap();
+    fs::write(source.path().join("dist/binary"), "build").unwrap();
+    let save = |key: &str| {
+        flux_stderr(
+            source.path(),
+            &["storage", "save", "--key", key, "--path", "dist"],
+        )
+    };
+    save("old");
+    let old = packs(objects.path());
+    fs::remove_dir_all(objects.path().join("objects/v3")).unwrap();
+    flux(source.path(), &["storage", "gc"]);
+    assert_eq!(packs(objects.path()), old, "grace period keeps the pack");
+
+    let again = save("new");
+    assert!(again.contains("packing 1 new blobs"), "{again}");
+    flux(source.path(), &["storage", "gc", "--grace-hours", "0"]);
+    fs::remove_dir_all(source.path().join("dist")).unwrap();
+    flux(
+        source.path(),
+        &[
+            "storage",
+            "restore",
+            "--key",
+            "new",
+            "--path",
+            "dist",
+            "--required",
+        ],
+    );
+    assert_eq!(
+        fs::read(source.path().join("dist/binary")).unwrap(),
+        b"build"
+    );
+}
+
+#[test]
+fn gc_deletes_nothing_when_a_manifest_is_newer_or_unreadable() {
+    let source = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    fs::write(
+        source.path().join("flux.toml"),
+        store_config(objects.path()),
+    )
+    .unwrap();
+    fs::create_dir(source.path().join("dist")).unwrap();
+    fs::write(source.path().join("dist/binary"), "build").unwrap();
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "only", "--path", "dist"],
+    );
+    let stored = packs(objects.path());
+    let manifests = objects.path().join("objects/v3");
+    let manifest = fs::read_dir(&manifests)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&manifest).unwrap();
+    let future = zstd_decode(&original).replacen("\"version\":3", "\"version\":4", 1);
+    for replacement in [
+        zstd::encode_all(future.as_bytes(), 3).unwrap(),
+        b"not a manifest".to_vec(),
+    ] {
+        fs::write(&manifest, replacement).unwrap();
+        flux_fails(source.path(), &["storage", "gc", "--grace-hours", "0"]);
+        assert_eq!(packs(objects.path()), stored, "gc deleted a pack");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_restore_blocks_saves_and_the_next_restore_starts_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    let config = store_config(objects.path());
+    fs::write(source.path().join("flux.toml"), &config).unwrap();
+    fs::write(destination.path().join("flux.toml"), &config).unwrap();
+    for (root, version) in [(source.path(), "new"), (destination.path(), "old")] {
+        for unit in ["a", "b"] {
+            fs::create_dir_all(root.join(format!("target/{unit}"))).unwrap();
+            fs::write(
+                root.join(format!("target/{unit}/lib")),
+                format!("{version} {unit}"),
+            )
+            .unwrap();
+        }
+    }
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "snapshot", "--path", "target"],
+    );
+    let restore = [
+        "storage",
+        "restore",
+        "--key",
+        "snapshot",
+        "--path",
+        "target",
+        "--required",
+    ];
+
+    // A read-only directory fails the restore after `a` is replaced.
+    let locked = destination.path().join("target/b");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(locked.join("probe"), "").is_ok() {
+        return;
+    }
+    flux_fails(destination.path(), &restore);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::read(destination.path().join("target/a/lib")).unwrap(),
+        b"new a"
+    );
+    assert_eq!(fs::read(locked.join("lib")).unwrap(), b"old b");
+
+    let refused = flux_fails(
+        destination.path(),
+        &["storage", "save", "--key", "mixed", "--path", "target"],
+    );
+    assert!(refused.contains("interrupted storage restore"), "{refused}");
+
+    let restored = flux_stderr(destination.path(), &restore);
+    assert!(restored.contains("keeping 0 matching files"), "{restored}");
+    assert_eq!(
+        tree(&destination.path().join("target")),
+        tree(&source.path().join("target"))
+    );
+    flux(
+        destination.path(),
+        &["storage", "save", "--key", "clean", "--path", "target"],
+    );
+}
+
+#[test]
+fn ranges_spanning_several_parts_and_blobs_restore_exactly() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    let config = store_config(objects.path());
+    fs::write(source.path().join("flux.toml"), &config).unwrap();
+    fs::write(destination.path().join("flux.toml"), &config).unwrap();
+    fs::create_dir_all(source.path().join("target/deps")).unwrap();
+    for index in 0..3 {
+        fs::write(
+            source.path().join(format!("target/deps/large-{index}")),
+            noise(index, 12 * 1024 * 1024 + 4099),
+        )
+        .unwrap();
+    }
+    for index in 0..10 {
+        fs::write(
+            source.path().join(format!("target/deps/small-{index}")),
+            format!("small {index}").repeat(100),
+        )
+        .unwrap();
+    }
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "snapshot", "--path", "target"],
+    );
+    assert_eq!(packs(objects.path()).len(), 1);
+    flux(
+        destination.path(),
+        &[
+            "storage",
+            "restore",
+            "--key",
+            "snapshot",
+            "--path",
+            "target",
+            "--required",
+        ],
+    );
+    assert_eq!(
+        tree(&destination.path().join("target")),
+        tree(&source.path().join("target"))
+    );
+}

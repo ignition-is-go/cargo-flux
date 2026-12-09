@@ -142,60 +142,50 @@ impl Remote {
         })
     }
 
-    /// Fetch byte ranges of several objects; `None` for a missing object.
-    /// Ranges are split into parts fetched concurrently, so one large blob
-    /// does not download as a single serial stream.
+    /// Fetch `(object, range)` requests as concurrent parts of at most
+    /// `PART` bytes and hand each part to `deliver` with its request index,
+    /// in order. False when an object is missing.
     pub(super) fn get_ranges(
         &self,
-        requests: &[(String, Vec<Range<u64>>)],
-    ) -> Result<Vec<Option<Vec<Bytes>>>> {
+        requests: &[(String, Range<u64>)],
+        mut deliver: impl FnMut(usize, Bytes) -> Result<()>,
+    ) -> Result<bool> {
         let mut parts = Vec::new();
-        for (request, (name, ranges)) in requests.iter().enumerate() {
+        for (request, (name, range)) in requests.iter().enumerate() {
             let location = self.location(name)?;
-            for (index, range) in ranges.iter().enumerate() {
-                for start in (range.start..range.end).step_by(PART as usize) {
-                    parts.push((
-                        request,
-                        index,
-                        location.clone(),
-                        start..(start + PART).min(range.end),
-                    ));
-                }
+            for start in (range.start..range.end).step_by(PART as usize) {
+                parts.push((
+                    request,
+                    location.clone(),
+                    start..(start + PART).min(range.end),
+                ));
             }
         }
-        let fetched: Vec<Option<Bytes>> = self.run("download", async {
-            futures_util::stream::iter(parts.iter().map(|(_, _, location, range)| async move {
-                match self.store.get_range(location, range.clone()).await {
-                    Ok(bytes) => {
-                        ensure!(
-                            bytes.len() as u64 == range.end - range.start,
-                            "incomplete storage range response"
-                        );
-                        Ok(Some(bytes))
+        self.run("download", async {
+            let mut fetched = futures_util::stream::iter(parts.iter().map(
+                |(request, location, range)| async move {
+                    match self.store.get_range(location, range.clone()).await {
+                        Ok(bytes) => {
+                            ensure!(
+                                bytes.len() as u64 == range.end - range.start,
+                                "incomplete storage range response"
+                            );
+                            Ok(Some((*request, bytes)))
+                        }
+                        Err(object_store::Error::NotFound { .. }) => Ok(None),
+                        Err(error) => Err(s3::storage_error("download", error)),
                     }
-                    Err(object_store::Error::NotFound { .. }) => Ok(None),
-                    Err(error) => Err(s3::storage_error("download", error)),
-                }
-            }))
-            .buffered(REQUESTS)
-            .try_collect()
-            .await
-        })?;
-        let mut output: Vec<Option<Vec<Vec<u8>>>> = requests
-            .iter()
-            .map(|(_, ranges)| Some(vec![Vec::new(); ranges.len()]))
-            .collect();
-        for ((request, index, _, _), bytes) in parts.iter().zip(fetched) {
-            match (bytes, &mut output[*request]) {
-                (Some(bytes), Some(ranges)) => ranges[*index].extend_from_slice(&bytes),
-                (None, slot) => *slot = None,
-                (Some(_), None) => (),
+                },
+            ))
+            .buffered(REQUESTS);
+            while let Some(part) = fetched.next().await {
+                let Some((request, bytes)) = part? else {
+                    return Ok(false);
+                };
+                deliver(request, bytes)?;
             }
-        }
-        Ok(output
-            .into_iter()
-            .map(|ranges| ranges.map(|ranges| ranges.into_iter().map(Bytes::from).collect()))
-            .collect())
+            Ok(true)
+        })
     }
 
     /// Names under `directory` (relative to the store) and their ages.

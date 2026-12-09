@@ -5,9 +5,14 @@
 //! cannot be set from user space, so a tool that writes a file and then puts
 //! its old modification time back still invalidates the entry. Platforms
 //! without that field never trust an entry and always hash.
+//!
+//! As with git's racily clean index entries, a file changed within `RACY` of
+//! being recorded is not cached: a filesystem with coarse timestamps can give
+//! a second write in that window the same stamp.
 use super::*;
 
 const FILE: &str = ".flux/storage/hashes-v1.json";
+const RACY: i128 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stamp {
@@ -71,7 +76,10 @@ impl Hashes {
     }
 
     pub(super) fn record(&mut self, path: PathBuf, stamp: Option<Stamp>, digest: String) {
-        match stamp {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_nanos() as i128);
+        match stamp.filter(|stamp| stamp.modified.max(stamp.changed) + RACY <= now) {
             Some(stamp) => self.entries.insert(path, (stamp, digest)),
             None => self.entries.remove(&path),
         };
@@ -91,6 +99,26 @@ impl Hashes {
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         pending.write_all(&serde_json::to_vec(self)?)?;
         pending.persist(file)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_changed_just_before_recording_are_rehashed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = Path::new("file");
+        fs::write(root.path().join(path), "contents")?;
+        let mut hashes = Hashes::default();
+        let stamp = Stamp::of(&root.path().join(path))?;
+        hashes.record(path.to_owned(), stamp, "stale".into());
+        assert_eq!(
+            hashes.digest(root.path(), path)?.1,
+            super::super::digest(&root.path().join(path))?
+        );
         Ok(())
     }
 }

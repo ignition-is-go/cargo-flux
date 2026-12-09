@@ -5,9 +5,9 @@
 //! SHA-256 of its bytes. Each manifest entry names the pack, offset and length
 //! of its blob, so restore fetches exactly the byte ranges it lacks. Save
 //! learns which blobs the store already holds from the manifest this checkout
-//! last restored or saved, after checking that its packs still exist; every
-//! other blob goes into new packs. A tree that did not change uploads only its
-//! manifest.
+//! last restored or saved, after checking that its packs still exist and GC
+//! has not marked them for deletion; every other blob goes into new packs. A
+//! tree that did not change uploads only its manifest.
 use super::hashes::{Hashes, Stamp};
 use super::remote::Remote;
 use super::*;
@@ -22,8 +22,11 @@ const LEDGER: &str = "cas/unreferenced.json";
 const PACK_BYTES: u64 = 64 * 1024 * 1024;
 /// Ranges of one pack closer than this are fetched as one request.
 const RANGE_GAP: u64 = 1024 * 1024;
-/// Compressed bytes held in memory while restoring.
-const FETCH_BYTES: u64 = 256 * 1024 * 1024;
+/// Fetched parts queued per range ahead of its decoder.
+const QUEUED_PARTS: usize = 2;
+/// Present while a restore is changing outputs in place. Its paths are a mix
+/// of two snapshots until the restore finishes.
+const RESTORING: &str = ".flux/storage/restoring.json";
 const ZERO_BLOCK: usize = 4096;
 /// Bound on a pack an untrusted manifest may point into.
 const MAX_PACK: u64 = 1 << 40;
@@ -161,7 +164,17 @@ fn inspect(root: &Path, hashes: &Hashes, path: &Path) -> Result<Local> {
     })
 }
 
-/// Blobs of the reference manifest whose packs still exist.
+fn unreferenced(remote: &Remote) -> Result<BTreeMap<String, u64>> {
+    Ok(remote
+        .get(LEDGER)?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Blobs of the reference manifest whose packs still exist and are not
+/// awaiting deletion. GC may delete a pack in its ledger at any moment, so
+/// those blobs are uploaded again instead.
 fn known_blobs(root: &Path, remote: &Remote, paths: &[PathBuf]) -> Result<BTreeMap<String, Blob>> {
     let Ok(bytes) = fs::read(reference_file(root, paths)?) else {
         return Ok(BTreeMap::new());
@@ -169,10 +182,12 @@ fn known_blobs(root: &Path, remote: &Remote, paths: &[PathBuf]) -> Result<BTreeM
     let Ok(reference) = serde_json::from_slice::<Snapshot>(&bytes) else {
         return Ok(BTreeMap::new());
     };
+    let doomed = unreferenced(remote)?;
     let packs = reference
         .files
         .values()
         .map(|entry| entry.blob.pack.clone())
+        .filter(|pack| !doomed.contains_key(pack))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
@@ -280,6 +295,10 @@ pub(super) fn save(
     files: &BTreeSet<PathBuf>,
     include_empty_directories: bool,
 ) -> Result<()> {
+    ensure!(
+        !root.join(RESTORING).exists(),
+        "an interrupted storage restore left the outputs untrusted; restore before saving"
+    );
     let remote = Remote::open(root, store)?;
     let started = std::time::Instant::now();
     let mut hashes = Hashes::load(root);
@@ -434,15 +453,20 @@ fn directory_modes(root: &Path, path: &Path, output: &mut BTreeMap<PathBuf, u32>
 }
 
 pub(super) fn fetch(root: &Path, store: &Store, key: &str) -> Result<Option<Snapshot>> {
-    let Some(bytes) = Remote::open(root, store)?.get(&manifest_name(key)?)? else {
-        return Ok(None);
-    };
+    Remote::open(root, store)?
+        .get(&manifest_name(key)?)?
+        .map(|bytes| parse(&bytes))
+        .transpose()
+}
+
+/// Decode a manifest; one newer than this binary is `Unusable`.
+fn parse(bytes: &[u8]) -> Result<Snapshot> {
     ensure!(
         bytes.len() as u64 <= 64 * 1024 * 1024,
         "oversized storage manifest"
     );
     let mut json = Vec::new();
-    zstd::stream::Decoder::new(&bytes[..])?
+    zstd::stream::Decoder::new(bytes)?
         .take(MAX_MANIFEST + 1)
         .read_to_end(&mut json)?;
     ensure!(
@@ -461,7 +485,7 @@ pub(super) fn fetch(root: &Path, store: &Store, key: &str) -> Result<Option<Snap
         ))
         .into());
     }
-    Ok(Some(serde_json::from_slice(&json)?))
+    Ok(serde_json::from_slice(&json)?)
 }
 
 fn validate(snapshot: &Snapshot, key: &str, paths: &[PathBuf]) -> Result<()> {
@@ -568,65 +592,177 @@ fn coalesce(blobs: &[&Blob]) -> BTreeMap<String, Vec<Range<u64>>> {
     packs
 }
 
+/// The bytes of one coalesced range, read in order as parts arrive.
+struct Parts {
+    receiver: std::sync::mpsc::Receiver<bytes::Bytes>,
+    current: bytes::Bytes,
+}
+
+impl Read for Parts {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        while self.current.is_empty() {
+            match self.receiver.recv() {
+                Ok(part) => self.current = part,
+                Err(_) => return Ok(0),
+            }
+        }
+        let read = output.len().min(self.current.len());
+        output[..read].copy_from_slice(&self.current.split_to(read));
+        Ok(read)
+    }
+}
+
+/// Decode each blob of one range into `stage/<digest>`, verified.
+fn unpack_range(
+    stage: &Path,
+    start: u64,
+    blobs: &[(&String, &Blob)],
+    mut parts: Parts,
+) -> Result<()> {
+    let mut position = start;
+    for (digest, blob) in blobs {
+        ensure!(blob.offset >= position, "overlapping storage blobs");
+        let gap = blob.offset - position;
+        ensure!(
+            std::io::copy(&mut (&mut parts).take(gap), &mut std::io::sink())? == gap,
+            "truncated storage range"
+        );
+        let mut frame = (&mut parts).take(blob.length);
+        let actual = write_sparse(&stage.join(digest), zstd::stream::Decoder::new(&mut frame)?)?;
+        ensure!(actual == **digest, "storage checksum mismatch");
+        std::io::copy(&mut frame, &mut std::io::sink())?;
+        ensure!(frame.limit() == 0, "truncated storage range");
+        position = blob.offset + blob.length;
+    }
+    Ok(())
+}
+
 /// Download every blob in `needed` into `stage/<digest>`, verified.
+///
+/// Parts stream from the store into one decoder per range, so memory holds
+/// the requests in flight plus `QUEUED_PARTS` per decoder, however large a
+/// blob is.
 fn download(remote: &Remote, stage: &Path, needed: &BTreeMap<String, Blob>) -> Result<u64> {
-    let ranges = coalesce(&needed.values().collect::<Vec<_>>());
+    use std::sync::{Mutex, atomic};
     let mut by_pack: BTreeMap<&str, Vec<(&String, &Blob)>> = BTreeMap::new();
     for (digest, blob) in needed {
         by_pack.entry(&blob.pack).or_default().push((digest, blob));
     }
-    let mut requests = ranges.into_iter().collect::<Vec<_>>();
-    let mut downloaded = 0;
-    while !requests.is_empty() {
-        let mut take = 0;
-        let mut bytes = 0;
-        while take < requests.len() && (take == 0 || bytes < FETCH_BYTES) {
-            bytes += requests[take]
-                .1
-                .iter()
-                .map(|range| range.end - range.start)
-                .sum::<u64>();
-            take += 1;
+    let mut ranges = Vec::new();
+    for (pack, merged) in coalesce(&needed.values().collect::<Vec<_>>()) {
+        let mut blobs = by_pack.remove(pack.as_str()).expect("coalesced pack");
+        blobs.sort_by_key(|(_, blob)| blob.offset);
+        let mut blobs = blobs.into_iter().peekable();
+        for range in merged {
+            let mut members = Vec::new();
+            while let Some(member) = blobs.next_if(|(_, blob)| blob.offset < range.end) {
+                members.push(member);
+            }
+            ranges.push((pack_name(&pack), range, members));
         }
-        let batch = requests.drain(..take).collect::<Vec<_>>();
-        let named = batch
-            .iter()
-            .map(|(pack, ranges)| (pack_name(pack), ranges.clone()))
-            .collect::<Vec<_>>();
-        let fetched = remote.get_ranges(&named)?;
-        let missing = fetched.iter().filter(|bytes| bytes.is_none()).count();
-        if missing > 0 {
-            return Err(Unusable(format!("{missing} packs are missing")).into());
-        }
-        downloaded += bytes;
-        let work = batch
-            .iter()
-            .zip(fetched)
-            .flat_map(|((pack, ranges), fetched)| {
-                let fetched = fetched.expect("missing packs returned above");
-                by_pack[pack.as_str()].iter().map(move |(digest, blob)| {
-                    let index = ranges
-                        .iter()
-                        .position(|range| {
-                            range.start <= blob.offset && blob.offset + blob.length <= range.end
-                        })
-                        .expect("coalesced ranges cover every blob");
-                    let start = (blob.offset - ranges[index].start) as usize;
-                    (
-                        (*digest).clone(),
-                        fetched[index].slice(start..start + blob.length as usize),
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        parallel_map(&work, |(digest, bytes)| {
-            let actual =
-                write_sparse(&stage.join(digest), zstd::stream::Decoder::new(&bytes[..])?)?;
-            ensure!(actual == *digest, "storage checksum mismatch");
-            Ok(())
-        })?;
     }
-    Ok(downloaded)
+    let requests = ranges
+        .iter()
+        .map(|(name, range, _)| (name.clone(), range.clone()))
+        .collect::<Vec<_>>();
+    let (senders, receivers): (Vec<_>, Vec<_>) = ranges
+        .iter()
+        .map(|_| std::sync::mpsc::sync_channel(QUEUED_PARTS))
+        .unzip();
+    let receivers = receivers.into_iter().map(Some).collect::<Vec<_>>();
+    let receivers = Mutex::new(receivers);
+    let next = atomic::AtomicUsize::new(0);
+    let stopped = atomic::AtomicBool::new(false);
+    let failure = Mutex::new(None);
+    let mut decoder_stopped = false;
+    let fetched = std::thread::scope(|scope| {
+        for _ in 0..hash_workers(ranges.len()) {
+            scope.spawn(|| {
+                while !stopped.load(atomic::Ordering::Relaxed) {
+                    let index = next.fetch_add(1, atomic::Ordering::Relaxed);
+                    let Some((_, range, blobs)) = ranges.get(index) else {
+                        break;
+                    };
+                    let receiver = receivers.lock().expect("receivers")[index]
+                        .take()
+                        .expect("each range is taken once");
+                    let parts = Parts {
+                        receiver,
+                        current: bytes::Bytes::new(),
+                    };
+                    if let Err(error) = unpack_range(stage, range.start, blobs, parts) {
+                        stopped.store(true, atomic::Ordering::Relaxed);
+                        failure.lock().expect("failure").get_or_insert(error);
+                        // Unblock the fetcher if it waits on an untaken range.
+                        for receiver in receivers.lock().expect("receivers").iter_mut() {
+                            receiver.take();
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        let mut senders = senders.into_iter().map(Some).collect::<Vec<_>>();
+        let mut open = 0;
+        let fetched = remote.get_ranges(&requests, |index, part| {
+            // Close finished ranges first so their decoders can finish and
+            // take up the range this part belongs to.
+            for sender in &mut senders[open..index] {
+                sender.take();
+            }
+            open = index;
+            let sent = senders[index].as_ref().expect("open range").send(part);
+            if sent.is_err() {
+                decoder_stopped = true;
+            }
+            sent.map_err(|_| anyhow::anyhow!("storage decoder stopped"))
+        });
+        stopped.store(
+            fetched.as_ref().map_or(true, |found| !found),
+            atomic::Ordering::Relaxed,
+        );
+        drop(senders);
+        fetched
+    });
+    let failure = failure.into_inner().expect("failure");
+    match fetched {
+        Ok(false) => Err(Unusable("a referenced pack is missing".into()).into()),
+        Err(_) if decoder_stopped => Err(failure.expect("a decoder failed")),
+        Err(error) => Err(error),
+        Ok(true) => failure.map_or_else(
+            || {
+                Ok(requests
+                    .iter()
+                    .map(|(_, range)| range.end - range.start)
+                    .sum())
+            },
+            Err,
+        ),
+    }
+}
+
+/// Delete the outputs an interrupted restore left half-written, so the next
+/// restore fetches them in full instead of trusting mixed files.
+pub(super) fn discard_interrupted(root: &Path) -> Result<()> {
+    let marker = root.join(RESTORING);
+    let Ok(bytes) = fs::read(&marker) else {
+        return Ok(());
+    };
+    let paths: Vec<PathBuf> =
+        serde_json::from_slice(&bytes).context("unreadable storage restore marker")?;
+    validate_paths(&paths)?;
+    eprintln!("storage discarding outputs of an interrupted restore");
+    for path in &paths {
+        let output = root.join(path);
+        match fs::symlink_metadata(&output) {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&output)?,
+            Ok(_) => fs::remove_file(&output)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::remove_file(marker)?;
+    Ok(())
 }
 
 /// Remove everything under `path` that the snapshot does not list.
@@ -748,6 +884,9 @@ pub(super) fn restore(
                 .map(Path::to_owned),
         );
     }
+    let marker = root.join(RESTORING);
+    fs::create_dir_all(marker.parent().context("restore marker parent")?)?;
+    fs::write(&marker, serde_json::to_vec(paths)?)?;
     for path in paths {
         prune(root, path, &snapshot, &directories)?;
     }
@@ -797,13 +936,34 @@ pub(super) fn restore(
     hashes.retain_only(paths, &listed);
     hashes.store(root)?;
     remember(root, &snapshot)?;
+    fs::remove_file(marker)?;
     phase("apply", started);
     Ok(())
+}
+
+/// Packs a stored manifest references. A manifest GC cannot read, or one in a
+/// newer format, aborts GC: its packs are unknown, so nothing is safe to delete.
+fn manifest_packs(remote: &Remote, name: &str) -> Result<BTreeSet<String>> {
+    let Some(bytes) = remote.get(name)? else {
+        return Ok(BTreeSet::new());
+    };
+    let snapshot = parse(&bytes).with_context(|| format!("storage gc cannot read {name}"))?;
+    Ok(snapshot
+        .files
+        .into_values()
+        .map(|entry| entry.blob.pack)
+        .collect())
 }
 
 /// Delete manifests older than `max_age`, then packs no manifest references
 /// that are older than `grace`. The grace period protects packs a running
 /// save has uploaded but not yet referenced from a manifest.
+///
+/// A save never reuses a pack in the ledger, and GC deletes only packs that
+/// stayed in the ledger for `grace`. So a save that reuses a deletable pack
+/// read the ledger before that pack entered it, and published either before
+/// the final manifest listing, which spares the pack, or more than `grace`
+/// later, which its own check after publishing catches.
 pub(super) fn gc(
     root: &Path,
     store: &Store,
@@ -818,6 +978,7 @@ pub(super) fn gc(
             .is_ok_and(|elapsed| elapsed > age)
     };
     let mut live = BTreeSet::new();
+    let mut scanned = BTreeSet::new();
     let mut expired = 0;
     let mut kept = 0;
     for (name, modified) in remote.list("objects/v3")? {
@@ -828,24 +989,16 @@ pub(super) fn gc(
             }
             continue;
         }
-        let Some(bytes) = remote.get(&name)? else {
-            continue;
-        };
-        let snapshot: Snapshot = serde_json::from_reader(zstd::stream::Decoder::new(&bytes[..])?)
-            .with_context(|| format!("unreadable storage manifest {name}"))?;
-        live.extend(snapshot.files.into_values().map(|entry| entry.blob.pack));
+        live.extend(manifest_packs(&remote, &name)?);
+        scanned.insert((name, modified));
         kept += 1;
     }
     // A pack becomes deletable only `grace` after GC first saw it
     // unreferenced, so a save that just reused it can still publish.
-    let first_seen: BTreeMap<String, u64> = remote
-        .get(LEDGER)?
-        .map(|bytes| serde_json::from_slice(&bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let first_seen = unreferenced(&remote)?;
     let seconds = now.duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let mut ledger = BTreeMap::new();
-    let mut deletable = Vec::new();
+    let mut deletable = BTreeMap::new();
     for (name, modified) in remote.list("cas/packs")? {
         let pack = name.rsplit('/').next().unwrap_or_default().to_owned();
         if live.contains(&pack) {
@@ -853,17 +1006,29 @@ pub(super) fn gc(
         }
         let since = first_seen.get(&pack).copied().unwrap_or(seconds);
         if older(modified, grace) && seconds.saturating_sub(since) >= grace.as_secs() {
-            deletable.push(name);
-        } else {
-            ledger.insert(pack, since);
+            deletable.insert(pack.clone(), name);
+        }
+        ledger.insert(pack, since);
+    }
+    // Manifests published during the scan may reuse a deletable pack.
+    if !deletable.is_empty() {
+        for (name, modified) in remote.list("objects/v3")? {
+            if !scanned.contains(&(name.clone(), modified)) {
+                for pack in manifest_packs(&remote, &name)? {
+                    deletable.remove(&pack);
+                    ledger.remove(&pack);
+                }
+            }
         }
     }
-    let unreferenced = ledger.len() + deletable.len();
+    let unreferenced = ledger.len();
     let deleted = deletable.len();
     if !dry_run {
+        // Deletable packs stay in the ledger until gone, so no save reuses
+        // one between this write and its deletion.
         remote.put(LEDGER, serde_json::to_vec(&ledger)?)?;
-        for name in deletable {
-            remote.delete(&name)?;
+        for name in deletable.values() {
+            remote.delete(name)?;
         }
     }
     let verb = if dry_run { "would delete" } else { "deleted" };
