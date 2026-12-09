@@ -616,6 +616,13 @@ fn nearest_snapshots_follow_git_trees_ancestors_and_lanes() {
     assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
     assert!(save("dev").contains("storage skipped save"));
 
+    // Building something new on that tree, such as another profile, saves it.
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
+    fs::write(root.path().join("target/release-output"), "two").unwrap();
+    assert!(!save("dev").contains("skipped"));
+    assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
+    assert!(root.path().join("target/release-output").is_file());
+
     // A branch off the first commit is not a descendant of the second, but
     // the lane pointer still offers the second ahead of the shared ancestor.
     git(&["switch", "--quiet", "--create", "feature", "HEAD~1"]);
