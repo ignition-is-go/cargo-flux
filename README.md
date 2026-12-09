@@ -361,6 +361,16 @@ before tree keys.
 
 The repository needs enough history to walk; use a full or deep clone in CI.
 
+Snapshots are content-addressed. A save uploads only the file contents the
+store lacks, in shared packs, plus a small manifest. A restore keeps local files
+that already match and downloads only the rest. On a persistent runner, a pull
+request that rebuilds one crate moves roughly that crate's outputs, not all of
+`target/`. Packs are never expired by age. Schedule garbage collection:
+
+```sh
+cargo flux storage gc --max-age-days 14
+```
+
 For one-off saves, use inline flags instead of a named snapshot:
 
 ```sh
@@ -369,7 +379,7 @@ cargo flux storage save --key "$KEY" --path target --plugin cargo \
 ```
 
 `--snapshot` cannot be combined with inline path, artifact or plugin flags.
-The generic storage layer owns validation, archives and transport; the Cargo
+The generic storage layer owns validation, snapshot format and transport; the Cargo
 plugin owns compiler identities and selection. [Snapshot details](docs/reference.md#intermediate-file-caching).
 
 ## Transfer finished artifacts

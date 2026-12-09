@@ -169,6 +169,7 @@ name = "cargo-flux"
 version = "0.14.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "dunce",
  "file-id",
@@ -1037,6 +1038,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1067,6 +1080,7 @@ dependencies = [
  "hyper",
  "itertools",
  "md-5",
+ "nix",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
@@ -1080,8 +1094,10 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "walkdir",
  "wasm-bindgen-futures",
  "web-time",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

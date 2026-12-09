@@ -640,3 +640,244 @@ fn nearest_snapshots_follow_git_trees_ancestors_and_lanes() {
     assert!(restore("dev").contains(&format!("storage hit: p/tree/{second}")));
     assert!(save("dev").contains("storage skipped save"));
 }
+
+fn flux_stderr(root: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-flux"))
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    stderr
+}
+
+fn packs(objects: &std::path::Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+    match fs::read_dir(objects.join("cas/packs")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().file_name()).collect(),
+        Err(_) => Default::default(),
+    }
+}
+
+fn tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            files.insert(
+                format!("{}/", path.strip_prefix(root).unwrap().display()),
+                Vec::new(),
+            );
+            for entry in fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+        } else {
+            files.insert(
+                path.strip_prefix(root).unwrap().display().to_string(),
+                fs::read(&path).unwrap(),
+            );
+        }
+    }
+    files
+}
+
+fn store_config(objects: &std::path::Path) -> String {
+    format!("[cache]\ndirectory={:?}\n", objects.to_string_lossy())
+}
+
+#[test]
+fn saves_upload_only_blobs_the_store_lacks() {
+    let source = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    fs::write(
+        source.path().join("flux.toml"),
+        store_config(objects.path()),
+    )
+    .unwrap();
+    fs::create_dir_all(source.path().join("target/deps")).unwrap();
+    for index in 0..20 {
+        fs::write(
+            source.path().join(format!("target/deps/unit-{index}.rlib")),
+            format!("compiled unit {index}").repeat(1000),
+        )
+        .unwrap();
+    }
+    let save = |key: &str| {
+        flux_stderr(
+            source.path(),
+            &["storage", "save", "--key", key, "--path", "target"],
+        )
+    };
+    save("first");
+    let first = packs(objects.path());
+    assert_eq!(first.len(), 1, "small files share one pack");
+
+    let unchanged = save("second");
+    assert_eq!(
+        packs(objects.path()),
+        first,
+        "unchanged tree uploaded a pack"
+    );
+    assert!(unchanged.contains("packing 0 new blobs"), "{unchanged}");
+
+    fs::write(
+        source.path().join("target/deps/unit-3.rlib"),
+        "rebuilt unit",
+    )
+    .unwrap();
+    let changed = save("third");
+    assert_eq!(packs(objects.path()).len(), 2, "one change adds one pack");
+    assert!(changed.contains("packing 1 new blobs"), "{changed}");
+}
+
+#[test]
+fn restores_fetch_only_missing_blobs_and_leave_the_exact_tree() {
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    let config = store_config(objects.path());
+    fs::write(source.path().join("flux.toml"), &config).unwrap();
+    fs::write(destination.path().join("flux.toml"), &config).unwrap();
+    fs::create_dir_all(source.path().join("target/debug/deps")).unwrap();
+    fs::create_dir_all(source.path().join("target/debug/empty")).unwrap();
+    for name in ["kept", "changed", "missing", "duplicate"] {
+        let contents = if name == "duplicate" { "kept" } else { name };
+        fs::write(
+            source.path().join(format!("target/debug/deps/{name}")),
+            contents.repeat(4096),
+        )
+        .unwrap();
+    }
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "snapshot", "--path", "target"],
+    );
+
+    let local = destination.path().join("target/debug/deps");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(destination.path().join("target/stale/nested")).unwrap();
+    fs::write(local.join("kept"), "kept".repeat(4096)).unwrap();
+    fs::write(local.join("changed"), "stale".repeat(4096)).unwrap();
+    fs::write(local.join("extra"), "not in the snapshot").unwrap();
+    fs::write(
+        destination.path().join("target/stale/nested/file"),
+        "not in the snapshot",
+    )
+    .unwrap();
+    let restored = flux_stderr(
+        destination.path(),
+        &[
+            "storage",
+            "restore",
+            "--key",
+            "snapshot",
+            "--path",
+            "target",
+            "--required",
+        ],
+    );
+    assert!(
+        restored.contains("keeping 1 matching files; fetching 3 blobs"),
+        "{restored}"
+    );
+    assert_eq!(
+        tree(&destination.path().join("target")),
+        tree(&source.path().join("target"))
+    );
+
+    let again = flux_stderr(
+        destination.path(),
+        &[
+            "storage",
+            "restore",
+            "--key",
+            "snapshot",
+            "--path",
+            "target",
+            "--required",
+        ],
+    );
+    assert!(
+        again.contains("keeping 4 matching files; fetching 0 blobs"),
+        "{again}"
+    );
+}
+
+#[test]
+fn gc_deletes_only_packs_unreferenced_for_the_grace_period() {
+    let source = tempfile::tempdir().unwrap();
+    let objects = tempfile::tempdir().unwrap();
+    fs::write(
+        source.path().join("flux.toml"),
+        store_config(objects.path()),
+    )
+    .unwrap();
+    fs::create_dir(source.path().join("dist")).unwrap();
+    fs::write(source.path().join("dist/binary"), "old build").unwrap();
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "old", "--path", "dist"],
+    );
+    let old = packs(objects.path());
+    fs::write(source.path().join("dist/binary"), "new build").unwrap();
+    flux(
+        source.path(),
+        &["storage", "save", "--key", "new", "--path", "dist"],
+    );
+    let new = packs(objects.path())
+        .difference(&old)
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(new.len(), 1);
+
+    flux(source.path(), &["storage", "gc", "--grace-hours", "0"]);
+    assert_eq!(
+        packs(objects.path()).len(),
+        2,
+        "referenced packs survive gc"
+    );
+
+    let manifests = objects.path().join("objects/v3");
+    let mut expired = 0;
+    for entry in fs::read_dir(&manifests).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = zstd_decode(&fs::read(&path).unwrap());
+        if bytes.contains("\"key\":\"old\"") {
+            fs::remove_file(path).unwrap();
+            expired += 1;
+        }
+    }
+    assert_eq!(expired, 1);
+
+    flux(source.path(), &["storage", "gc"]);
+    assert_eq!(
+        packs(objects.path()).len(),
+        2,
+        "a newly unreferenced pack waits out the grace period"
+    );
+    flux(source.path(), &["storage", "gc", "--grace-hours", "0"]);
+    assert_eq!(packs(objects.path()), new);
+
+    fs::remove_dir_all(source.path().join("dist")).unwrap();
+    flux(
+        source.path(),
+        &[
+            "storage",
+            "restore",
+            "--key",
+            "new",
+            "--path",
+            "dist",
+            "--required",
+        ],
+    );
+    assert_eq!(
+        fs::read(source.path().join("dist/binary")).unwrap(),
+        b"new build"
+    );
+}
+
+fn zstd_decode(bytes: &[u8]) -> String {
+    String::from_utf8(zstd::decode_all(bytes).unwrap()).unwrap()
+}

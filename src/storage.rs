@@ -10,8 +10,11 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::cache::Store;
 
+mod cas;
+mod hashes;
 pub(crate) mod nearest;
 mod parallel;
+mod remote;
 pub(crate) mod space;
 
 const HASH_WORKERS: usize = 8;
@@ -34,6 +37,7 @@ struct FileState {
     footprint: Option<space::Footprint>,
 }
 
+#[cfg(test)]
 fn file_state(path: &Path) -> Result<FileState> {
     let modified = fs::metadata(path)?
         .modified()?
@@ -269,57 +273,15 @@ pub fn save(
         files = plan.files;
         include_empty_directories = plan.include_empty_directories;
     }
-    let started = std::time::Instant::now();
-    eprintln!(
-        "storage hashing {} files ({} workers)",
-        files.len(),
-        hash_workers(files.len())
-    );
-    let hashes = map_files(&files, |path| file_state(&root.join(path)))?;
-    phase("hash", started);
-    let manifest = Manifest {
-        version: 2,
-        key: key.into(),
-        paths: paths.to_vec(),
-        files: hashes.clone(),
-    };
-    let mut temporary = tempfile::NamedTempFile::new()?;
-    let started = std::time::Instant::now();
-    eprintln!("storage compressing archive");
-    parallel::save(
+    cas::save(
         root,
-        temporary.as_file_mut(),
-        manifest,
+        store,
+        key,
+        paths,
+        &original_files,
+        &files,
         include_empty_directories,
-    )?;
-    temporary.flush()?;
-    phase("compress", started);
-    let started = std::time::Instant::now();
-    eprintln!("storage verifying snapshot stability");
-    // Recheck producer inputs without expanding a second target tree: a build
-    // snapshot can be hundreds of gigabytes of sparse files.
-    let mut current = BTreeSet::new();
-    for path in paths {
-        collect(root, path, &mut current)?;
-    }
-    ensure!(
-        current == original_files,
-        "storage files changed during upload preparation"
-    );
-    map_files(&files, |path| {
-        ensure!(
-            file_state(&root.join(path))? == hashes[path],
-            "storage contents changed during upload preparation"
-        );
-        Ok(())
-    })?;
-    phase("verify source", started);
-    let bytes = temporary.as_file().metadata()?.len();
-    let started = std::time::Instant::now();
-    eprintln!("storage uploading {bytes} compressed bytes");
-    transfer(root, store, key, true, temporary.path(), false, 0)?;
-    phase("upload", started);
-    Ok(())
+    )
 }
 
 fn unpack(archive: &Path, stage: &Path, key: &str, paths: &[PathBuf], reserve: u64) -> Result<()> {
@@ -400,6 +362,23 @@ fn verify(stage: &Path, manifest: &Manifest, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Delete expired snapshot manifests and unreferenced packs.
+pub fn gc(
+    root: &Path,
+    store: &Store,
+    max_age_days: Option<u64>,
+    grace_hours: u64,
+    dry_run: bool,
+) -> Result<()> {
+    cas::gc(
+        root,
+        store,
+        max_age_days.map(|days| std::time::Duration::from_secs(days * 24 * 60 * 60)),
+        std::time::Duration::from_secs(grace_hours * 60 * 60),
+        dry_run,
+    )
+}
+
 /// Restore the first key that exists and return it.
 pub fn restore(
     root: &Path,
@@ -413,6 +392,11 @@ pub fn restore(
     ensure!(!keys.is_empty(), "declare at least one storage key");
     for key in keys {
         let attempt = (|| -> Result<bool> {
+            if let Some(snapshot) = cas::fetch(root, store, key)? {
+                cas::restore(root, store, snapshot, key, paths, reserve)?;
+                println!("storage hit: {key}");
+                return Ok(true);
+            }
             let temporary = tempfile::NamedTempFile::new()?;
             let started = std::time::Instant::now();
             eprintln!("storage downloading archive");
@@ -472,7 +456,9 @@ pub fn restore(
             Ok(true) => return Ok(Some(key.clone())),
             Ok(false) => (),
             Err(error)
-                if !required && error.downcast_ref::<space::InsufficientSpace>().is_some() =>
+                if !required
+                    && (error.downcast_ref::<space::InsufficientSpace>().is_some()
+                        || error.downcast_ref::<cas::Unusable>().is_some()) =>
             {
                 eprintln!("storage skipped snapshot: {error}");
             }
@@ -567,11 +553,15 @@ mod tests {
         fs::create_dir(root.path().join("dist"))?;
         fs::write(root.path().join("dist/binary"), "original")?;
         save(root.path(), &store, "one", &["dist".into()], None)?;
-        let object = root
-            .path()
-            .join(format!(".flux/cache/{}.tar", object_key("one")?));
-        let bytes = fs::read(&object)?;
-        fs::write(object, &bytes[..bytes.len() / 2])?;
+        let pack = fs::read_dir(root.path().join(".flux/cache/cas/packs"))?
+            .next()
+            .context("saved pack")??
+            .path();
+        let mut bytes = fs::read(&pack)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(pack, bytes)?;
+        fs::write(root.path().join("dist/binary"), "changed")?;
         assert!(
             restore(
                 root.path(),
@@ -583,7 +573,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(fs::read(root.path().join("dist/binary"))?, b"original");
+        assert_eq!(fs::read(root.path().join("dist/binary"))?, b"changed");
         assert!(save(root.path(), &store, "bad", &["../outside".into()], None,).is_err());
         assert!(
             save(
@@ -673,14 +663,10 @@ mod tests {
             after.blocks() * 512 < after.len() / 2,
             "sparse archive became dense"
         );
-        assert!(
-            fs::metadata(
-                root.path()
-                    .join(format!(".flux/cache/{}.tar", object_key("snapshot")?))
-            )?
-            .len()
-                < 1024 * 1024
-        );
+        let stored = fs::read_dir(root.path().join(".flux/cache/cas/packs"))?
+            .map(|pack| Ok(pack?.metadata()?.len()))
+            .sum::<Result<u64>>()?;
+        assert!(stored < 1024 * 1024, "sparse holes were stored densely");
         Ok(())
     }
 }
