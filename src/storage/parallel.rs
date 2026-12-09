@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_legacy_snapshots_without_overwriting_their_object() -> Result<()> {
+    fn restores_legacy_snapshots_and_removes_them_when_saving_the_new_format() -> Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("dist/empty"))?;
         fs::write(root.path().join("dist/output"), "legacy")?;
@@ -581,7 +581,6 @@ mod tests {
         archive.append_data(&mut header, MANIFEST, &bytes[..])?;
         archive.append_dir_all("dist", root.path().join("dist"))?;
         archive.into_inner()?.finish()?;
-        let legacy_bytes = fs::read(&object)?;
         fs::remove_dir_all(root.path().join("dist"))?;
         assert!(
             restore(
@@ -603,7 +602,9 @@ mod tests {
             &["dist".into()],
             None,
         )?;
-        assert_eq!(fs::read(&object)?, legacy_bytes);
+        // Older releases read only archives, so the new save removes this one
+        // rather than leave them a stale snapshot of the same key.
+        assert!(!object.exists());
         fs::remove_dir_all(root.path().join("dist"))?;
         restore(
             root.path(),
