@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod cache;
+mod publish;
 
 pub(crate) struct CargoPlugin;
 
@@ -29,6 +30,10 @@ impl ManifestPlugin for CargoPlugin {
             invocation.variables,
             invocation.capture_stdout,
         )
+    }
+
+    fn failure_rules(&self, program: &str, args: &[String]) -> crate::retry::FailureRules {
+        publish::failure_rules(program, args)
     }
 
     fn dispatch_entrypoint(&self) -> Result<()> {

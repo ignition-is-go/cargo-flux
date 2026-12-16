@@ -9,11 +9,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod publish;
+
 pub(crate) struct PackageJsonPlugin;
 
 impl ManifestPlugin for PackageJsonPlugin {
     fn name(&self) -> &'static str {
         "npm"
+    }
+
+    fn failure_rules(&self, program: &str, args: &[String]) -> crate::retry::FailureRules {
+        publish::failure_rules(program, args)
     }
 
     fn discover_manifests(&self, root: &Path) -> Result<Vec<PathBuf>> {
