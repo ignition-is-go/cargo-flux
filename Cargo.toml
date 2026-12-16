@@ -10,7 +10,7 @@ keywords = ["cargo", "workspace", "monorepo", "task-runner", "polyglot"]
 categories = ["development-tools::cargo-plugins", "development-tools::build-utils"]
 
 [package.metadata.flux]
-tasks = ["build", "test", "lint", "release"]
+tasks = ["build", "test", "lint"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
