@@ -108,6 +108,7 @@ fn compiler_credentials_are_isolated_to_the_daemon_and_read_only_is_preserved() 
     let binary = directory.path().join("sccache");
     std::fs::write(&binary, r#"#!/bin/bash
 printf '%s:%s:%s:%s\n' "$1" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$SCCACHE_S3_RW_MODE" >> "$CAPTURE"
+if [[ "$1" == --start-server ]]; then printf 'idle=%s\n' "${SCCACHE_IDLE_TIMEOUT-unset}" >> "$CAPTURE"; fi
 "#).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let action: serde_yaml::Value = serde_yaml::from_str(include_str!("../action.yml")).unwrap();
@@ -150,6 +151,9 @@ printf '%s:%s:%s:%s\n' "$1" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$SCCA
     let calls = std::fs::read_to_string(capture).unwrap();
     assert!(calls.contains("--start-server:flux-client:flux-secret:READ_ONLY"));
     assert!(calls.contains("--zero-stats:existing-client:existing-secret:READ_ONLY"));
+    // Intent: the daemon never idles out, since a restarted one has no S3 keys
+    // and fails the build once 600 s pass without a rustc request.
+    assert!(calls.lines().any(|line| line == "idle=0"), "{calls}");
     let exported = std::fs::read_to_string(env_file).unwrap();
     assert!(!exported.contains("AWS_"));
     assert!(!exported.contains("flux-secret"));
