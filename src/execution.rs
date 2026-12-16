@@ -1,10 +1,11 @@
 //! Process lifecycle and output routing shared by all ecosystem plugins.
 use crate::tasks::TaskCommand;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 pub(crate) struct Invocation<'a> {
     pub(crate) program: &'a str,
@@ -29,7 +30,28 @@ pub(crate) trait ExecutionObserver {
     fn finish(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Whether a failed run's stderr reaches `after_failure`. Flux then relays
+    /// stderr through a pipe, so the task no longer writes to a terminal there.
+    fn reads_stderr(&self) -> bool {
+        false
+    }
+    /// What a failed run means, read from the end of its stderr.
+    fn after_failure(&mut self, _stderr: &str) -> AfterFailure {
+        AfterFailure::Fail
+    }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AfterFailure {
+    Fail,
+    /// Wait this long, then run the same command again.
+    RunAgain(Duration),
+    /// The command refused work that is already done, so the task succeeded.
+    AlreadyDone,
+}
+
+/// A failed compile can write megabytes; why a command failed is at the end.
+const KEPT_STDERR_BYTES: usize = 64 * 1024;
 
 struct TaskChild(Child);
 impl Drop for TaskChild {
@@ -39,12 +61,24 @@ impl Drop for TaskChild {
     }
 }
 
+/// `publishes` marks a command that uploads one package to a registry; see
+/// `crate::publish`.
 pub(crate) fn execute(
     task: &TaskCommand,
     cwd: &Path,
     variables: &BTreeMap<String, String>,
     capture_stdout: bool,
+    publishes: bool,
 ) -> Result<Option<String>> {
+    if publishes {
+        let mut command = spawnable(task, cwd, variables)?;
+        return execute_observed(
+            &mut command,
+            Some(crate::publish::observer()),
+            cwd,
+            capture_stdout,
+        );
+    }
     execute_with_plugins(
         task,
         cwd,
@@ -63,15 +97,7 @@ pub(crate) fn execute_with_plugins(
 ) -> Result<Option<String>> {
     let mut observer = None;
     let mut command = match task {
-        TaskCommand::Shell(script) => {
-            let mut command = Command::new("sh");
-            command
-                .arg("-lc")
-                .arg(script)
-                .current_dir(cwd)
-                .envs(variables);
-            command
-        }
+        TaskCommand::Shell(_) => spawnable(task, cwd, variables)?,
         TaskCommand::Argv(argv) => {
             let (program, args) = argv
                 .split_first()
@@ -87,9 +113,7 @@ pub(crate) fn execute_with_plugins(
                 observer = Some(prepared.observer);
                 prepared.command
             } else {
-                let mut command = Command::new(program);
-                command.args(args).current_dir(cwd).envs(variables);
-                command
+                spawnable(task, cwd, variables)?
             }
         }
     };
@@ -104,18 +128,93 @@ pub(crate) fn execute_with_plugins(
     Ok(None)
 }
 
+fn spawnable(
+    task: &TaskCommand,
+    cwd: &Path,
+    variables: &BTreeMap<String, String>,
+) -> Result<Command> {
+    let mut command = match task {
+        TaskCommand::Shell(script) => {
+            let mut command = Command::new("sh");
+            command.arg("-lc").arg(script);
+            command
+        }
+        TaskCommand::Argv(argv) => {
+            let (program, args) = argv
+                .split_first()
+                .context("resolved task command was empty")?;
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+    };
+    command.current_dir(cwd).envs(variables);
+    Ok(command)
+}
+
 fn execute_observed(
     command: &mut Command,
     mut observer: Option<Box<dyn ExecutionObserver>>,
     cwd: &Path,
     capture_stdout: bool,
 ) -> Result<Option<String>> {
-    let mut child = TaskChild(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?,
-    );
+    let reads_stderr = observer
+        .as_ref()
+        .is_some_and(|observer| observer.reads_stderr());
+    let captured = loop {
+        let run = run_observed(command, &mut observer, reads_stderr, capture_stdout)?;
+        if run.status.success() {
+            break run.captured;
+        }
+        let after = match (run.stderr, observer.as_mut()) {
+            (Some(stderr), Some(observer)) => observer.after_failure(&stderr),
+            _ => AfterFailure::Fail,
+        };
+        match after {
+            AfterFailure::Fail => bail!("task execution failed in {}", cwd.display()),
+            AfterFailure::RunAgain(wait) => std::thread::sleep(wait),
+            AfterFailure::AlreadyDone => break run.captured,
+        }
+    };
+    let captured = if capture_stdout {
+        if !captured.is_empty() && !captured.ends_with(b"\n") {
+            writeln!(std::io::stdout())?;
+        }
+        Some(String::from_utf8(captured).context("task stdout was not UTF-8")?)
+    } else {
+        None
+    };
+    if let Some(observer) = observer.as_mut()
+        && let Err(error) = observer.finish()
+    {
+        eprintln!("task observation unavailable: {error:#}");
+    }
+    Ok(captured)
+}
+
+struct ObservedRun {
+    status: ExitStatus,
+    captured: Vec<u8>,
+    stderr: Option<String>,
+}
+
+fn run_observed(
+    command: &mut Command,
+    observer: &mut Option<Box<dyn ExecutionObserver>>,
+    reads_stderr: bool,
+    capture_stdout: bool,
+) -> Result<ObservedRun> {
+    let stderr = if reads_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::inherit()
+    };
+    let mut child = TaskChild(command.stdout(Stdio::piped()).stderr(stderr).spawn()?);
+    let relay = child
+        .0
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(move || relay_stderr(stderr)));
     let mut captured = Vec::new();
     let mut output = BufReader::new(child.0.stdout.take().context("task stdout")?);
     let mut line = Vec::new();
@@ -131,23 +230,37 @@ fn execute_observed(
         }
         line.clear();
     }
-    ensure!(
-        child.0.wait()?.success(),
-        "task execution failed in {}",
-        cwd.display()
-    );
-    let captured = if capture_stdout {
-        if !captured.is_empty() && !captured.ends_with(b"\n") {
-            writeln!(std::io::stdout())?;
+    let status = child.0.wait()?;
+    let stderr = relay
+        .map(|relay| {
+            relay
+                .join()
+                .map_err(|_| anyhow!("task stderr relay panicked"))?
+                .context("task stderr")
+        })
+        .transpose()?;
+    Ok(ObservedRun {
+        status,
+        captured,
+        stderr,
+    })
+}
+
+fn relay_stderr(mut stderr: ChildStderr) -> std::io::Result<String> {
+    let mut kept = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        std::io::stderr().write_all(&buffer[..read])?;
+        kept.extend_from_slice(&buffer[..read]);
+        if kept.len() > KEPT_STDERR_BYTES {
+            kept.drain(..kept.len() - KEPT_STDERR_BYTES);
         }
-        Some(String::from_utf8(captured).context("task stdout was not UTF-8")?)
-    } else {
-        None
-    };
-    if let Some(observer) = observer.as_mut()
-        && let Err(error) = observer.finish()
-    {
-        eprintln!("task observation unavailable: {error:#}");
     }
-    Ok(captured)
+    Ok(String::from_utf8_lossy(&kept).into_owned())
 }

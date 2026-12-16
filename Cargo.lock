@@ -170,6 +170,7 @@ version = "0.15.1"
 dependencies = [
  "anyhow",
  "bytes",
+ "chrono",
  "clap",
  "dunce",
  "file-id",

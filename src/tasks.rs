@@ -123,6 +123,11 @@ impl TaskRegistry {
             .get(task_name)
             .ok_or_else(|| anyhow!("task `{task_name}` is not defined in flux.toml"))?;
         let has_root = task.has_root_command()?;
+        if task.publishes && has_root {
+            bail!(
+                "task `{task_name}` sets `publishes`, which applies only to package commands; a structured `cargo publish` root step needs no setting"
+            );
+        }
         if task.cache.is_some() && (!has_root || task.has_package_command()) {
             bail!("task `{task_name}` caching currently requires a root-only task");
         }
@@ -299,6 +304,11 @@ impl TaskRegistry {
                 package.ecosystem
             );
         }
+        if task.publishes && task.workspace_batchable {
+            bail!(
+                "task `{task_name}` sets both `publishes` and `workspace_batchable`; a registry refuses one package of a batch, so Flux cannot tell which were published"
+            );
+        }
         validate_task_variables(task, package, task_name)?;
         let command = interpolate_command(command, package, task_name)?;
 
@@ -318,6 +328,7 @@ impl TaskRegistry {
                 .cloned()
                 .unwrap_or_default(),
             command,
+            publishes: task.publishes,
         })
     }
 
@@ -497,6 +508,8 @@ pub struct ResolvedTask {
     pub package_dir: std::path::PathBuf,
     pub variables: BTreeMap<String, String>,
     pub command: TaskCommand,
+    /// The command uploads to a package registry; see `crate::publish`.
+    pub publishes: bool,
 }
 
 impl ResolvedTask {
@@ -645,6 +658,10 @@ struct TaskDefinition {
     include_dev_dependencies: bool,
     #[serde(default)]
     workspace_batchable: bool,
+    /// Package commands upload to a registry, so Flux skips a version it
+    /// already has and waits out crates.io's rate limit.
+    #[serde(default)]
+    publishes: bool,
     #[serde(default)]
     variables: Vec<String>,
     /// Command executed once from the workspace root.
@@ -1507,6 +1524,7 @@ npm = ["npm", "run", "build"]
                 "run".to_string(),
                 "build:production".to_string(),
             ]),
+            publishes: false,
         };
 
         assert_eq!(resolved.render(), "web:build [npm] {mode=production}");

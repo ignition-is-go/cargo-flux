@@ -877,6 +877,51 @@ Flux currently still considers certain non-dev dependency types where they are p
 
 Flux also prints warnings to stderr when a workspace package references another workspace package from a special dependency section such as Cargo `dev-dependencies`, Cargo `build-dependencies`, npm `devDependencies`, or uv dev dependency groups. These warnings do not change planning; they are just a signal that the repo is depending on workspace packages through non-runtime sections.
 
+## Registry Publishing
+
+Flux finishes a publish past two registry refusals that need no fix.
+
+- **A version the registry already has.** Running a release again after it
+  stopped part way meets the packages it already published. Flux treats the
+  registry's refusal as done and goes on to the next package: Cargo's
+  `crate <name>@<version> already exists on ... index`, crates.io's
+  ``crate version `<version>` is already uploaded``, and the npm registry's
+  `You cannot publish over the previously published versions`. The npm
+  registry's other refusal, `Cannot publish over previously published version`,
+  answers a version that was unpublished, so it still fails.
+- **crates.io's rate limit.** crates.io limits new crates and new versions per
+  account, so another release on the same account can use up the allowance part
+  way through a publish. When crates.io answers with a 429 that names a time,
+  Flux waits until a few seconds past it and runs the same command again, up to
+  30 attempts. crates.io checks the limit before storing the upload, so the
+  crate was not published. A 429 that names no time, such as the daily limit on
+  versions of one crate, fails at once.
+
+Every other failure fails at once. Flux reads the refusal from the end of the
+command's stderr, which it relays through a pipe, so the command does not see a
+terminal there.
+
+A structured `cargo publish` command, as a package task or a root step, gets
+this without any setting, except when `workspace_batchable` runs it for several
+packages at once. A package task whose commands publish another way,
+such as a shell string or `npm publish`, sets `publishes = true`:
+
+```toml
+[tasks.publish]
+cascade = "all"
+autoapply = "inherit"
+publishes = true
+cargo = ["cargo", "publish", "--locked"]
+bun = "cp package.json package.json.bak && bun ./apply-publish-config.ts && npm publish --access public; status=$?; mv package.json.bak package.json; exit $status"
+```
+
+Flux takes a refusal as the outcome of the whole command, and a rate-limited
+command runs again whole, so a command in a task that sets `publishes` should
+publish one package and be safe to run twice. `publishes` applies only to package
+commands, so Flux refuses it beside `root` or `root_steps`, and beside
+`workspace_batchable`, where one refused package says nothing about the rest of
+the batch.
+
 ## Task Definitions
 
 Logical tasks are defined in a repo-level `flux.toml`.
@@ -971,6 +1016,19 @@ Batching only happens at execution time. Compatible Cargo tasks may be combined 
 Today this is implemented for Cargo commands. When multiple Cargo packages have the same logical task and that task is marked `workspace_batchable`, Flux can collapse them into a single workspace Cargo invocation such as `cargo check -p a -p b -p c`.
 
 This is an execution optimization only. The dependency graph, task availability rules, failure policy, and plan output still operate on package-task nodes. Batched Cargo commands run from the workspace root; unbatched commands retain their package working directory.
+
+### `publishes`
+
+Marks a package task whose commands upload to a registry, so Flux skips a
+version the registry already has and waits out crates.io's rate limit. A
+structured `cargo publish` needs no setting. See
+[Registry Publishing](#registry-publishing).
+
+```toml
+[tasks.publish]
+publishes = true
+npm = "npm publish --access public"
+```
 
 ### `ecosystem_depends_on`
 
@@ -1520,8 +1578,11 @@ manifest discovery/parsing contract. The shared runner passes structured
 invocations to providers; a provider can decline unsupported commands. A prepared
 invocation supplies a command and an observer, while the runner owns spawning,
 waiting, user output and capture. Observer finalization runs only after success;
-metadata failures are diagnostic and do not fail successful tasks. Shell commands
-bypass observation.
+metadata failures are diagnostic and do not fail successful tasks. An observer
+can also read a failed run's stderr and ask the runner to wait and run the same
+command again, or to count the failure as done. Shell commands bypass
+observation, except in a task that sets `publishes`, where the runner observes
+the command for [registry refusals](#registry-publishing).
 
 Snapshot policies prepare before file enumeration so providers can acquire
 coordination guards. Their selection is bounded to enumerated files, and the

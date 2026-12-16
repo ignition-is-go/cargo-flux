@@ -6,6 +6,7 @@ mod git;
 mod graph;
 mod manifest;
 mod plugins;
+mod publish;
 mod snapshot;
 mod stamp;
 mod storage;
@@ -864,6 +865,7 @@ fn execute_root_plan(
                 root,
                 &std::collections::BTreeMap::new(),
                 capture,
+                publish::recognizes(command),
             )?;
             if output.is_some() {
                 captured_stdout = output;
@@ -908,7 +910,7 @@ fn execute_task(
     cwd: &std::path::Path,
     variables: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
-    execute_task_with_output(command, cwd, variables, false).map(|_| ())
+    execute_task_with_output(command, cwd, variables, false, false).map(|_| ())
 }
 
 fn execute_task_with_output(
@@ -916,8 +918,9 @@ fn execute_task_with_output(
     cwd: &std::path::Path,
     variables: &std::collections::BTreeMap<String, String>,
     capture_stdout: bool,
+    publishes: bool,
 ) -> Result<Option<String>> {
-    execution::execute(command, cwd, variables, capture_stdout)
+    execution::execute(command, cwd, variables, capture_stdout, publishes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1004,11 +1007,16 @@ fn append_github_outputs(input: &std::path::Path, output_file: &std::path::Path)
 
 fn execute_unit(unit: &ExecutionUnit, _root: &std::path::Path) -> Result<()> {
     match unit {
-        ExecutionUnit::Single(resolved) => execute_task(
+        ExecutionUnit::Single(resolved) => execution::execute(
             &resolved.command,
             &resolved.package_dir,
             &resolved.variables,
-        ),
+            false,
+            resolved.publishes || publish::recognizes(&resolved.command),
+        )
+        .map(|_| ()),
+        // Not observed for publishing: a registry refusing one package of a
+        // batch says nothing about the rest.
         ExecutionUnit::Batch(batch) => {
             execute_task(&batch.command, &batch.working_dir, &batch.variables).with_context(|| {
                 format!(
@@ -1144,6 +1152,7 @@ mod tests {
             package_dir: PathBuf::from("."),
             variables: BTreeMap::new(),
             command: TaskCommand::Argv(vec!["false".to_string()]),
+            publishes: false,
         };
 
         let result = handle_task_failure(&resolved, anyhow::anyhow!("boom"), false);
@@ -1161,6 +1170,7 @@ mod tests {
             package_dir: PathBuf::from("."),
             variables: BTreeMap::new(),
             command: TaskCommand::Argv(vec!["false".to_string()]),
+            publishes: false,
         };
 
         let result = handle_task_failure(&resolved, anyhow::anyhow!("boom"), false);
@@ -1487,6 +1497,7 @@ cargo = ["cargo", "check"]
             package_dir: PathBuf::from(package_name),
             variables: BTreeMap::new(),
             command: TaskCommand::Argv(vec!["cargo".to_string(), "check".to_string()]),
+            publishes: false,
         }
     }
 
