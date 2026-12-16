@@ -323,10 +323,14 @@ runs:
         fi
         # Only the daemon receives S3 credential aliases required by sccache.
         # Existing AWS_* values in subsequent workflow steps remain unchanged.
+        # The daemon must outlive the job: a server that a later rustc call
+        # restarts has no keys, so sccache's idle exit fails the build. The
+        # runner's orphan-process cleanup stops the daemon at job end.
         AWS_ACCESS_KEY_ID="$CARGO_FLUX_S3_ACCESS_KEY_ID" \
         AWS_SECRET_ACCESS_KEY="$CARGO_FLUX_S3_SECRET_ACCESS_KEY" \
         AWS_SESSION_TOKEN="${CARGO_FLUX_S3_SESSION_TOKEN:-}" \
         AWS_EC2_METADATA_DISABLED=true \
+        SCCACHE_IDLE_TIMEOUT=0 \
         sccache --start-server
         sccache --zero-stats
         for name in SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_BASEDIRS SCCACHE_IGNORE_SERVER_IO_ERROR SCCACHE_S3_USE_SSL SCCACHE_S3_RW_MODE RUSTC_WRAPPER; do

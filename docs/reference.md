@@ -550,6 +550,8 @@ The setup action also accepts optional `toolchain`, `components`, `targets`,
 Compiler caching uses the dedicated Flux S3 client. Credential aliases needed
 by sccache are passed only to its isolated daemon, leaving the job's existing
 credential environment unchanged.
+The daemon has no idle timeout, because a server restarted by a later step would
+have no credentials; the runner stops it when the job ends.
 
 The repository includes an explicit MinIO integration test:
 
