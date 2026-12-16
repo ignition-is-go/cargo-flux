@@ -1,11 +1,11 @@
 //! Process lifecycle and output routing shared by all ecosystem plugins.
+use crate::retry::{AfterFailure, Judge, Retry};
 use crate::tasks::TaskCommand;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
-use std::time::Duration;
 
 pub(crate) struct Invocation<'a> {
     pub(crate) program: &'a str,
@@ -30,24 +30,6 @@ pub(crate) trait ExecutionObserver {
     fn finish(&mut self) -> Result<()> {
         Ok(())
     }
-    /// Whether a failed run's stderr reaches `after_failure`. Flux then relays
-    /// stderr through a pipe, so the task no longer writes to a terminal there.
-    fn reads_stderr(&self) -> bool {
-        false
-    }
-    /// What a failed run means, read from the end of its stderr.
-    fn after_failure(&mut self, _stderr: &str) -> AfterFailure {
-        AfterFailure::Fail
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AfterFailure {
-    Fail,
-    /// Wait this long, then run the same command again.
-    RunAgain(Duration),
-    /// The command refused work that is already done, so the task succeeded.
-    AlreadyDone,
 }
 
 /// A failed compile can write megabytes; why a command failed is at the end.
@@ -61,29 +43,21 @@ impl Drop for TaskChild {
     }
 }
 
-/// `publishes` marks a command that uploads one package to a registry; see
-/// `crate::publish`.
+/// `retry` judges failed runs; `None` for a command covering several
+/// packages, which is never judged (see `crate::retry`).
 pub(crate) fn execute(
     task: &TaskCommand,
     cwd: &Path,
     variables: &BTreeMap<String, String>,
     capture_stdout: bool,
-    publishes: bool,
+    retry: Option<&Retry>,
 ) -> Result<Option<String>> {
-    if publishes {
-        let mut command = spawnable(task, cwd, variables)?;
-        return execute_observed(
-            &mut command,
-            Some(crate::publish::observer()),
-            cwd,
-            capture_stdout,
-        );
-    }
     execute_with_plugins(
         task,
         cwd,
         variables,
         capture_stdout,
+        retry,
         &crate::plugins::default_plugins(),
     )
 }
@@ -93,8 +67,10 @@ pub(crate) fn execute_with_plugins(
     cwd: &Path,
     variables: &BTreeMap<String, String>,
     capture_stdout: bool,
+    retry: Option<&Retry>,
     plugins: &[Box<dyn crate::plugins::ManifestPlugin>],
 ) -> Result<Option<String>> {
+    let judge = retry.and_then(|retry| retry.judge(task, plugins));
     let mut observer = None;
     let mut command = match task {
         TaskCommand::Shell(_) => spawnable(task, cwd, variables)?,
@@ -117,8 +93,8 @@ pub(crate) fn execute_with_plugins(
             }
         }
     };
-    if observer.is_some() || capture_stdout {
-        return execute_observed(&mut command, observer, cwd, capture_stdout);
+    if observer.is_some() || judge.is_some() || capture_stdout {
+        return execute_observed(&mut command, observer, judge, cwd, capture_stdout);
     }
     ensure!(
         command.status()?.success(),
@@ -155,19 +131,17 @@ fn spawnable(
 fn execute_observed(
     command: &mut Command,
     mut observer: Option<Box<dyn ExecutionObserver>>,
+    mut judge: Option<Judge>,
     cwd: &Path,
     capture_stdout: bool,
 ) -> Result<Option<String>> {
-    let reads_stderr = observer
-        .as_ref()
-        .is_some_and(|observer| observer.reads_stderr());
     let captured = loop {
-        let run = run_observed(command, &mut observer, reads_stderr, capture_stdout)?;
+        let run = run_observed(command, &mut observer, judge.is_some(), capture_stdout)?;
         if run.status.success() {
             break run.captured;
         }
-        let after = match (run.stderr, observer.as_mut()) {
-            (Some(stderr), Some(observer)) => observer.after_failure(&stderr),
+        let after = match (run.stderr, judge.as_mut()) {
+            (Some(stderr), Some(judge)) => judge.after_failure(&stderr),
             _ => AfterFailure::Fail,
         };
         match after {

@@ -1,7 +1,8 @@
-//! A publish job must finish a release: crates.io rate limits are per account,
-//! so one repository's release can make another's `cargo publish` fail with a
-//! 429, and running a release again after it stopped part way meets packages
-//! the registry already has.
+//! A task can run a failed command again, or count it as done, when its stderr
+//! says so. A publish job must finish a release: crates.io rate limits are per
+//! account, so one repository's release can make another's `cargo publish` fail
+//! with a 429, and running a release again after it stopped part way meets
+//! packages the registry already has.
 #![cfg(unix)]
 
 use std::fs;
@@ -27,6 +28,14 @@ const NPM_ALREADY_PUBLISHED: &str = "\
 npm error code E403
 npm error 403 403 Forbidden - PUT https://registry.npmjs.org/@govbr-ds%2fwebcomponents - You cannot publish over the previously published versions: 1.3.1.";
 
+// The first and last lines of cargo 1.100's error when a registry refused the
+// connection, with the package path shortened.
+const REFUSED_CONNECTION: &str = "\
+error: failed to get `serde` as a dependency of package `app v0.1.0 (/work/app)`
+
+Caused by:
+  [7] Could not connect to server (Failed to connect to 127.0.0.1:9 after 0 ms: Could not connect to server)";
+
 #[test]
 fn publish_waits_out_a_crates_io_rate_limit_and_publishes_again() {
     let root = temp_dir("publish-rate-limit");
@@ -35,6 +44,7 @@ fn publish_waits_out_a_crates_io_rate_limit_and_publishes_again() {
     let cargo = stand_in(
         &root,
         "cargo",
+        "publish",
         &format!(
             "if [ \"$(wc -l < \"$ATTEMPTS\")\" -eq 1 ]; then\n\
              cat >&2 <<'EOF'\n{RATE_LIMITED}\nEOF\n\
@@ -65,6 +75,7 @@ fn a_publish_root_step_waits_out_a_crates_io_rate_limit() {
     let cargo = stand_in(
         &root,
         "cargo",
+        "publish",
         &format!(
             "if [ \"$(wc -l < \"$ATTEMPTS\")\" -eq 1 ]; then\n\
              cat >&2 <<'EOF'\n{RATE_LIMITED}\nEOF\n\
@@ -93,6 +104,7 @@ fn a_rerun_skips_a_crate_already_published_and_publishes_the_rest() {
     let cargo = stand_in(
         &root,
         "cargo",
+        "publish",
         &format!(
             "if [ \"$(basename \"$PWD\")\" = app ]; then\n\
              cat >&2 <<'EOF'\n{ALREADY_EXISTS}\nEOF\n\
@@ -118,20 +130,22 @@ fn a_rerun_skips_a_crate_already_published_and_publishes_the_rest() {
 }
 
 #[test]
-fn a_shell_publish_command_skips_an_already_published_version_when_the_task_publishes() {
+fn a_shell_publish_command_skips_an_already_published_version_its_task_names() {
     let root = temp_dir("publish-shell");
     // A shell command around `npm publish` that restores a file it edits,
     // whatever npm answers, as a package with publish-time overrides does.
     let npm = stand_in(
         &root,
         "npm",
+        "publish",
         &format!("cat >&2 <<'EOF'\n{NPM_ALREADY_PUBLISHED}\nEOF\nexit 1\n"),
     );
     write_workspace(
         &root,
         &["app"],
         &format!(
-            "[tasks.publish]\ncascade = \"all\"\nautoapply = \"inherit\"\npublishes = true\n\
+            "[tasks.publish]\ncascade = \"all\"\nautoapply = \"inherit\"\n\
+             done_when = ['You cannot publish over the previously published versions']\n\
              cargo = \"cp Cargo.toml Cargo.toml.bak && '{}' publish --access public; status=$?; mv Cargo.toml.bak Cargo.toml; exit $status\"\n",
             npm.display()
         ),
@@ -146,6 +160,64 @@ fn a_shell_publish_command_skips_an_already_published_version_when_the_task_publ
     assert!(!root.join("app/Cargo.toml.bak").exists());
 }
 
+#[test]
+fn a_task_runs_a_command_again_when_its_failure_matches_retry_when() {
+    let root = temp_dir("retry-when");
+    let tool = stand_in(
+        &root,
+        "tool",
+        "fetch",
+        &format!(
+            "if [ \"$(wc -l < \"$ATTEMPTS\")\" -eq 1 ]; then\n\
+             cat >&2 <<'EOF'\n{REFUSED_CONNECTION}\nEOF\n\
+             exit 101\n\
+             fi\n"
+        ),
+    );
+    write_workspace(
+        &root,
+        &["app"],
+        &format!(
+            "[tasks.publish]\ncascade = \"all\"\nautoapply = \"inherit\"\n\
+             retry_when = ['Could not connect to server']\nretry_delay = 0\n\
+             cargo = [{tool:?}, \"fetch\"]\n"
+        ),
+    );
+
+    let output = run_task(&root, "publish");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(attempts(&root), 2, "stderr: {stderr}");
+    assert!(root.join("app/published").exists());
+}
+
+#[test]
+fn a_task_stops_running_a_command_again_after_retry_attempts() {
+    let root = temp_dir("retry-attempts");
+    let tool = stand_in(
+        &root,
+        "tool",
+        "fetch",
+        &format!("cat >&2 <<'EOF'\n{REFUSED_CONNECTION}\nEOF\nexit 101\n"),
+    );
+    write_workspace(
+        &root,
+        &["app"],
+        &format!(
+            "[tasks.publish]\ncascade = \"all\"\nautoapply = \"inherit\"\n\
+             retry_when = ['Could not connect to server']\nretry_delay = 0\nretry_attempts = 3\n\
+             cargo = [{tool:?}, \"fetch\"]\n"
+        ),
+    );
+
+    let output = run_task(&root, "publish");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr: {stderr}");
+    assert_eq!(attempts(&root), 3, "stderr: {stderr}");
+}
+
 fn run_task(root: &Path, task: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cargo-flux"))
         .args(["--root", root.to_str().expect("UTF-8 root"), "run", task])
@@ -153,9 +225,9 @@ fn run_task(root: &Path, task: &str) -> Output {
         .expect("run cargo flux")
 }
 
-/// A `program` that refuses `publish` the way `refusal` decides, counting each
+/// A `program` that fails `subcommand` the way `refusal` decides, counting each
 /// attempt in `attempts`, and otherwise marks its package `published`.
-fn stand_in(root: &Path, program: &str, refusal: &str) -> PathBuf {
+fn stand_in(root: &Path, program: &str, subcommand: &str, refusal: &str) -> PathBuf {
     let bin = root.join("bin");
     fs::create_dir_all(&bin).expect("create bin");
     let path = bin.join(program);
@@ -163,7 +235,7 @@ fn stand_in(root: &Path, program: &str, refusal: &str) -> PathBuf {
         &path,
         format!(
             "#!/bin/sh\n\
-             test \"$1\" = publish || exit 2\n\
+             test \"$1\" = {subcommand} || exit 2\n\
              ATTEMPTS='{attempts}'\n\
              echo x >> \"$ATTEMPTS\"\n\
              {refusal}\

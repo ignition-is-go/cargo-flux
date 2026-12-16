@@ -877,50 +877,66 @@ Flux currently still considers certain non-dev dependency types where they are p
 
 Flux also prints warnings to stderr when a workspace package references another workspace package from a special dependency section such as Cargo `dev-dependencies`, Cargo `build-dependencies`, npm `devDependencies`, or uv dev dependency groups. These warnings do not change planning; they are just a signal that the repo is depending on workspace packages through non-runtime sections.
 
-## Registry Publishing
+## Retrying Failed Commands
 
-Flux finishes a publish past two registry refusals that need no fix.
+A task can judge a failed command by the end of its stderr: run it again, count
+it as done, or fail as usual.
 
-- **A version the registry already has.** Running a release again after it
-  stopped part way meets the packages it already published. Flux treats the
-  registry's refusal as done and goes on to the next package: Cargo's
-  `crate <name>@<version> already exists on ... index`, crates.io's
-  ``crate version `<version>` is already uploaded``, and the npm registry's
-  `You cannot publish over the previously published versions`. The npm
-  registry's other refusal, `Cannot publish over previously published version`,
+```toml
+[tasks.fetch]
+retry_when = ['Could not connect to server']
+retry_delay = 5
+retry_attempts = 4
+cargo = ["cargo", "fetch", "--locked"]
+```
+
+- `retry_when` lists patterns that run the same command again. A pattern with a
+  group named `at` that captures an HTTP date, such as
+  `Wed, 09 Dec 2026 08:23:41 GMT`, waits until a few seconds past that time.
+  Otherwise Flux waits `retry_delay` seconds (default 10).
+- `done_when` lists patterns that mean the command refused work that is already
+  done, so the task succeeds.
+- `retry_attempts` caps how many times the command runs (default 30).
+
+Patterns are [regular expressions](https://docs.rs/regex/latest/regex/#syntax).
+When both kinds match, the one that matches later in stderr decides, because a
+command reports what it stopped on last. Every other failure fails at once.
+Flux relays a judged command's stderr through a pipe, so the command does not
+see a terminal there. A command that is judged should be safe to run twice.
+
+The settings apply to every command of the task: package commands, `root` and
+`root_steps`. Flux refuses them beside `workspace_batchable`, because a batch's
+failure does not say which package it was about.
+
+### Plugin Failure Rules
+
+Language plugins add the rules they know for their own tools to every structured
+command they recognize, without any setting. A shell string reaches no plugin,
+and a batched command is never judged.
+
+- **cargo publish.** Cargo's `crate <name>@<version> already exists on ... index`
+  and crates.io's ``crate version `<version>` is already uploaded`` count as
+  done, so a release that stopped part way can run again. crates.io limits new
+  crates and new versions per account, so another release on the same account
+  can use up the allowance part way through a publish. A 429 that names a time
+  waits until then and publishes the same crate again; crates.io checks the
+  limit before storing the upload, so the crate was not published. A 429 that
+  names no time, such as the daily limit on versions of one crate, fails.
+- **npm publish.** The npm registry's
+  `You cannot publish over the previously published versions` counts as done.
+  Its other refusal, `Cannot publish over previously published version`,
   answers a version that was unpublished, so it still fails.
-- **crates.io's rate limit.** crates.io limits new crates and new versions per
-  account, so another release on the same account can use up the allowance part
-  way through a publish. When crates.io answers with a 429 that names a time,
-  Flux waits until a few seconds past it and runs the same command again, up to
-  30 attempts. crates.io checks the limit before storing the upload, so the
-  crate was not published. A 429 that names no time, such as the daily limit on
-  versions of one crate, fails at once.
 
-Every other failure fails at once. Flux reads the refusal from the end of the
-command's stderr, which it relays through a pipe, so the command does not see a
-terminal there.
-
-A structured `cargo publish` command, as a package task or a root step, gets
-this without any setting, except when `workspace_batchable` runs it for several
-packages at once. A package task whose commands publish another way,
-such as a shell string or `npm publish`, sets `publishes = true`:
+A task that publishes through a shell string names the refusal itself:
 
 ```toml
 [tasks.publish]
 cascade = "all"
 autoapply = "inherit"
-publishes = true
+done_when = ['You cannot publish over the previously published versions']
 cargo = ["cargo", "publish", "--locked"]
 bun = "cp package.json package.json.bak && bun ./apply-publish-config.ts && npm publish --access public; status=$?; mv package.json.bak package.json; exit $status"
 ```
-
-Flux takes a refusal as the outcome of the whole command, and a rate-limited
-command runs again whole, so a command in a task that sets `publishes` should
-publish one package and be safe to run twice. `publishes` applies only to package
-commands, so Flux refuses it beside `root` or `root_steps`, and beside
-`workspace_batchable`, where one refused package says nothing about the rest of
-the batch.
 
 ## Task Definitions
 
@@ -1017,16 +1033,14 @@ Today this is implemented for Cargo commands. When multiple Cargo packages have 
 
 This is an execution optimization only. The dependency graph, task availability rules, failure policy, and plan output still operate on package-task nodes. Batched Cargo commands run from the workspace root; unbatched commands retain their package working directory.
 
-### `publishes`
+### `retry_when`, `done_when`, `retry_attempts` and `retry_delay`
 
-Marks a package task whose commands upload to a registry, so Flux skips a
-version the registry already has and waits out crates.io's rate limit. A
-structured `cargo publish` needs no setting. See
-[Registry Publishing](#registry-publishing).
+Judge a failed command by the end of its stderr: run it again, or count it as
+done. See [Retrying Failed Commands](#retrying-failed-commands).
 
 ```toml
 [tasks.publish]
-publishes = true
+done_when = ['You cannot publish over the previously published versions']
 npm = "npm publish --access public"
 ```
 
@@ -1578,11 +1592,10 @@ manifest discovery/parsing contract. The shared runner passes structured
 invocations to providers; a provider can decline unsupported commands. A prepared
 invocation supplies a command and an observer, while the runner owns spawning,
 waiting, user output and capture. Observer finalization runs only after success;
-metadata failures are diagnostic and do not fail successful tasks. An observer
-can also read a failed run's stderr and ask the runner to wait and run the same
-command again, or to count the failure as done. Shell commands bypass
-observation, except in a task that sets `publishes`, where the runner observes
-the command for [registry refusals](#registry-publishing).
+metadata failures are diagnostic and do not fail successful tasks. Shell commands
+bypass observation. A provider can also supply failure rules for a structured
+command, which the runner applies beside the task's `retry_when` and `done_when`;
+see [Plugin Failure Rules](#plugin-failure-rules).
 
 Snapshot policies prepare before file enumeration so providers can acquire
 coordination guards. Their selection is bounded to enumerated files, and the

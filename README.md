@@ -166,8 +166,8 @@ cargo = ["cargo", "publish", "--locked"]
 Opt a release entrypoint into `publish`, then inspect `cargo flux plan publish`
 before running it. A structured `cargo publish` skips a version the registry
 already has, so a release that stopped part way can run again, and waits out
-crates.io's rate limit; set `publishes = true` on a task that publishes another
-way. See [registry publishing](docs/reference.md#registry-publishing), the
+crates.io's rate limit; any task can name its own retries. See
+[retrying failed commands](docs/reference.md#retrying-failed-commands), the
 [planning rules](docs/reference.md#planning-semantics) for cascade behavior and
 [ecosystem-specific prerequisites](docs/reference.md#ecosystem_depends_on).
 

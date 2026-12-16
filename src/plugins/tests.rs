@@ -1,6 +1,7 @@
 //! Exercise extension contracts with a provider that knows nothing about Cargo.
 use super::*;
 use crate::execution::{ExecutionObserver, Invocation, PreparedInvocation, execute_with_plugins};
+use crate::retry::{FailureRules, Retry};
 use crate::snapshot::{SnapshotPlan, SnapshotPolicy, SnapshotSelection};
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +47,16 @@ impl ManifestPlugin for FixturePlugin {
                 fail: self.fail_observation,
             }),
         })
+    }
+
+    fn failure_rules(&self, program: &str, _: &[String]) -> FailureRules {
+        if program != "fixture-tool" {
+            return FailureRules::default();
+        }
+        FailureRules {
+            retry: Vec::new(),
+            done: vec![regex::Regex::new("is not a git command").unwrap()],
+        }
     }
 
     fn snapshot_policy(&self, options: &toml::Table) -> Result<Box<dyn SnapshotPolicy>> {
@@ -133,7 +144,14 @@ fn non_cargo_plugin_observes_execution_without_owning_process_lifecycle() -> Res
         let (state, plugins) = fixture(fail_observation);
         let root = tempfile::tempdir()?;
         let task = TaskCommand::Argv(vec!["fixture-tool".into(), "--version".into()]);
-        let output = execute_with_plugins(&task, root.path(), &Default::default(), true, &plugins)?;
+        let output = execute_with_plugins(
+            &task,
+            root.path(),
+            &Default::default(),
+            true,
+            None,
+            &plugins,
+        )?;
         assert_eq!(output.as_deref(), Some(""));
         let state = state.lock().unwrap();
         assert_eq!(state.prepared, 1);
@@ -152,10 +170,39 @@ fn failed_tasks_do_not_commit_observations_and_release_guards() -> Result<()> {
         "fixture-tool".into(),
         "flux-invalid-subcommand".into(),
     ]);
-    assert!(execute_with_plugins(&task, root.path(), &Default::default(), true, &plugins).is_err());
+    assert!(
+        execute_with_plugins(
+            &task,
+            root.path(),
+            &Default::default(),
+            true,
+            None,
+            &plugins
+        )
+        .is_err()
+    );
     let state = state.lock().unwrap();
     assert_eq!(state.finished, 0);
     assert_eq!(state.dropped, 1);
+    Ok(())
+}
+
+#[test]
+fn a_plugin_failure_rule_judges_the_structured_commands_it_recognizes() -> Result<()> {
+    let (_, plugins) = fixture(false);
+    let root = tempfile::tempdir()?;
+    let task = TaskCommand::Argv(vec![
+        "fixture-tool".into(),
+        "flux-invalid-subcommand".into(),
+    ]);
+    execute_with_plugins(
+        &task,
+        root.path(),
+        &Default::default(),
+        false,
+        Some(&Retry::default()),
+        &plugins,
+    )?;
     Ok(())
 }
 
@@ -164,7 +211,14 @@ fn declined_invocations_keep_their_output() -> Result<()> {
     let (state, plugins) = fixture(false);
     let root = tempfile::tempdir()?;
     let task = TaskCommand::Argv(vec!["git".into(), "--version".into()]);
-    let output = execute_with_plugins(&task, root.path(), &Default::default(), true, &plugins)?;
+    let output = execute_with_plugins(
+        &task,
+        root.path(),
+        &Default::default(),
+        true,
+        None,
+        &plugins,
+    )?;
     assert!(output.unwrap().starts_with("git version "));
     assert_eq!(state.lock().unwrap().prepared, 0);
     Ok(())
@@ -177,7 +231,14 @@ fn shell_tasks_bypass_plugin_observation() -> Result<()> {
     let root = tempfile::tempdir()?;
     let task = TaskCommand::Shell("printf 'opaque output'".into());
     assert_eq!(
-        execute_with_plugins(&task, root.path(), &Default::default(), true, &plugins)?,
+        execute_with_plugins(
+            &task,
+            root.path(),
+            &Default::default(),
+            true,
+            None,
+            &plugins
+        )?,
         Some("opaque output".into())
     );
     assert_eq!(state.lock().unwrap().prepared, 0);

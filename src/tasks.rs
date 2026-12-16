@@ -123,11 +123,6 @@ impl TaskRegistry {
             .get(task_name)
             .ok_or_else(|| anyhow!("task `{task_name}` is not defined in flux.toml"))?;
         let has_root = task.has_root_command()?;
-        if task.publishes && has_root {
-            bail!(
-                "task `{task_name}` sets `publishes`, which applies only to package commands; a structured `cargo publish` root step needs no setting"
-            );
-        }
         if task.cache.is_some() && (!has_root || task.has_package_command()) {
             bail!("task `{task_name}` caching currently requires a root-only task");
         }
@@ -187,6 +182,7 @@ impl TaskRegistry {
             plan.push(ResolvedRootTask {
                 task_name: task_name.to_string(),
                 commands,
+                retry: task.retry(),
                 depends_on: task.depends_on.clone(),
                 output_names: task.outputs.keys().cloned().collect(),
                 condition,
@@ -304,9 +300,10 @@ impl TaskRegistry {
                 package.ecosystem
             );
         }
-        if task.publishes && task.workspace_batchable {
+        let retry = task.retry();
+        if retry.has_patterns() && task.workspace_batchable {
             bail!(
-                "task `{task_name}` sets both `publishes` and `workspace_batchable`; a registry refuses one package of a batch, so Flux cannot tell which were published"
+                "task `{task_name}` sets `retry_when` or `done_when` beside `workspace_batchable`; a batch's failure does not say which package it was about"
             );
         }
         validate_task_variables(task, package, task_name)?;
@@ -328,7 +325,7 @@ impl TaskRegistry {
                 .cloned()
                 .unwrap_or_default(),
             command,
-            publishes: task.publishes,
+            retry,
         })
     }
 
@@ -508,8 +505,7 @@ pub struct ResolvedTask {
     pub package_dir: std::path::PathBuf,
     pub variables: BTreeMap<String, String>,
     pub command: TaskCommand,
-    /// The command uploads to a package registry; see `crate::publish`.
-    pub publishes: bool,
+    pub retry: crate::retry::Retry,
 }
 
 impl ResolvedTask {
@@ -561,6 +557,7 @@ impl ResolvedTask {
 pub struct ResolvedRootTask {
     pub task_name: String,
     pub commands: Vec<TaskCommand>,
+    pub retry: crate::retry::Retry,
     pub depends_on: Vec<String>,
     pub output_names: Vec<String>,
     pub condition: Option<OutputCondition>,
@@ -658,10 +655,15 @@ struct TaskDefinition {
     include_dev_dependencies: bool,
     #[serde(default)]
     workspace_batchable: bool,
-    /// Package commands upload to a registry, so Flux skips a version it
-    /// already has and waits out crates.io's rate limit.
-    #[serde(default)]
-    publishes: bool,
+    /// stderr patterns that run a failed command again; see `crate::retry`.
+    #[serde(default, deserialize_with = "crate::retry::deserialize_patterns")]
+    retry_when: Vec<regex::Regex>,
+    /// stderr patterns that count a failed command as done.
+    #[serde(default, deserialize_with = "crate::retry::deserialize_patterns")]
+    done_when: Vec<regex::Regex>,
+    retry_attempts: Option<std::num::NonZeroU32>,
+    /// Seconds before running again when the `retry_when` match names no time.
+    retry_delay: Option<u64>,
     #[serde(default)]
     variables: Vec<String>,
     /// Command executed once from the workspace root.
@@ -801,6 +803,15 @@ impl TaskDefinition {
             bail!("a task's `root_steps` cannot be empty");
         }
         Ok(self.root.is_some() || self.root_steps.is_some())
+    }
+
+    fn retry(&self) -> crate::retry::Retry {
+        crate::retry::Retry::new(
+            self.retry_when.clone(),
+            self.done_when.clone(),
+            self.retry_attempts,
+            self.retry_delay,
+        )
     }
 
     fn root_commands(&self) -> Result<Vec<TaskCommand>> {
@@ -1207,6 +1218,42 @@ npm = ["npm", "run", "build"]
     }
 
     #[test]
+    fn retry_patterns_beside_workspace_batchable_are_refused() {
+        let root = temp_dir("task-retry-batchable");
+        fs::write(
+            root.join("flux.toml"),
+            r#"[tasks.publish]
+workspace_batchable = true
+done_when = ['already exists on \S+ index']
+cargo = ["cargo", "publish"]
+"#,
+        )
+        .expect("write config");
+
+        let registry = TaskRegistry::load(&root).expect("load registry");
+        let package = Package {
+            id: PackageId::new(Ecosystem::Cargo, "core"),
+            name: "core".into(),
+            ecosystem: Ecosystem::Cargo,
+            cargo_publishable: true,
+            development_dependencies: Vec::new(),
+            manifest_path: root.join("core/Cargo.toml"),
+            js_package_manager: None,
+            task_opt_ins: Default::default(),
+            bridged_dependencies: Default::default(),
+            internal_dependencies: vec![],
+        };
+
+        let error = registry
+            .resolve(&package, "publish")
+            .expect_err("a batch's failure does not name its package");
+        assert!(
+            error.to_string().contains("workspace_batchable"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn reads_task_cascade_flag() {
         let root = temp_dir("task-cascade-flag");
         fs::write(
@@ -1524,7 +1571,7 @@ npm = ["npm", "run", "build"]
                 "run".to_string(),
                 "build:production".to_string(),
             ]),
-            publishes: false,
+            retry: Default::default(),
         };
 
         assert_eq!(resolved.render(), "web:build [npm] {mode=production}");

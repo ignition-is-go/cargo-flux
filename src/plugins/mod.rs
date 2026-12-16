@@ -28,6 +28,14 @@ pub(crate) trait ManifestPlugin {
         None
     }
 
+    /// What this ecosystem's tools say when a structured command fails: work
+    /// already done, or a wait before running again. The core judges failed
+    /// runs with these rules beside the task's own `retry_when` and
+    /// `done_when`.
+    fn failure_rules(&self, _program: &str, _args: &[String]) -> crate::retry::FailureRules {
+        crate::retry::FailureRules::default()
+    }
+
     fn dispatch_entrypoint(&self) -> Result<()> {
         Ok(())
     }
