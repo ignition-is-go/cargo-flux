@@ -11,6 +11,8 @@ use std::process::Command;
 pub(super) mod record;
 mod sources;
 
+const MAX_RETAINED_GENERATIONS: usize = 2;
+
 #[derive(Default)]
 struct Unit {
     package: Option<String>,
@@ -20,6 +22,8 @@ struct Unit {
     sources: BTreeSet<PathBuf>,
     dep_info: Vec<String>,
     features: BTreeSet<String>,
+    stems: BTreeSet<String>,
+    newest_mtime: Option<std::time::SystemTime>,
     fingerprint: bool,
 }
 
@@ -181,6 +185,17 @@ pub(super) fn select(
             .is_some_and(|extension| extension == "json")
             && let Some((_, package, _)) = fingerprint_location(path)
         {
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                unit.stems.insert(stem.to_owned());
+            }
+            if let Ok(metadata) = fs::metadata(root.join(path))
+                && let Ok(modified) = metadata.modified()
+            {
+                unit.newest_mtime = Some(match unit.newest_mtime {
+                    Some(existing) => existing.max(modified),
+                    None => modified,
+                });
+            }
             let fingerprint: Fingerprint =
                 serde_json::from_reader(fs::File::open(root.join(path))?)
                     .with_context(|| format!("invalid Cargo fingerprint: {}", path.display()))?;
@@ -257,6 +272,62 @@ pub(super) fn select(
         }
     }
     obsolete.retain(|id| obsolete_versions.contains(id) || !protected.contains(id));
+    let mut generations = BTreeMap::new();
+    for (id, unit) in &units {
+        if !obsolete.contains(id)
+            && unit.fingerprint
+            && let Some(package) = &unit.package
+            && !unit.stems.is_empty()
+        {
+            generations
+                .entry((
+                    id.0.clone(),
+                    package.clone(),
+                    unit.stems.clone(),
+                    unit.features.clone(),
+                ))
+                .or_insert_with(Vec::new)
+                .push(id.clone());
+        }
+    }
+    let mut candidates = BTreeSet::new();
+    for members in generations.values_mut() {
+        if members.len() > MAX_RETAINED_GENERATIONS {
+            members.sort_by(|a, b| {
+                let unit_a = &units[a];
+                let unit_b = &units[b];
+                unit_b
+                    .newest_mtime
+                    .cmp(&unit_a.newest_mtime)
+                    .then_with(|| b.1.cmp(&a.1))
+            });
+            candidates.extend(members[MAX_RETAINED_GENERATIONS..].iter().cloned());
+        }
+    }
+    if !candidates.is_empty() {
+        let mut needed_values = BTreeSet::new();
+        for (id, unit) in &units {
+            if !obsolete.contains(id) && !candidates.contains(id) {
+                needed_values.extend(unit.dependencies.iter().copied());
+            }
+        }
+        loop {
+            let before = needed_values.len();
+            for (id, unit) in &units {
+                if !obsolete.contains(id) && !unit.values.is_disjoint(&needed_values) {
+                    needed_values.extend(unit.dependencies.iter().copied());
+                }
+            }
+            if needed_values.len() == before {
+                break;
+            }
+        }
+        for id in &candidates {
+            if units[id].values.is_disjoint(&needed_values) {
+                obsolete.insert(id.clone());
+            }
+        }
+    }
     loop {
         let live_values = units
             .iter()
@@ -433,4 +504,236 @@ pub(in crate::plugins::cargo) fn compatibility_key(
         flags,
     ))?;
     Ok(format!("cargo/{:x}", Sha256::digest(identity)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    #[test]
+    fn select_prunes_older_generations_preserving_newest_two_and_keeps_distinct_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("target");
+
+        let mut files = BTreeSet::new();
+
+        // Package A: lib target has 3 generations across history (h1, h2, h3).
+        let now = SystemTime::now();
+        let t1 = now - Duration::from_secs(300);
+        let t2 = now - Duration::from_secs(200);
+        let t3 = now - Duration::from_secs(100);
+
+        let fp1_dir = target.join("debug/.fingerprint/pkg_a-1111111111111111");
+        fs::create_dir_all(&fp1_dir).unwrap();
+        let fp1_json = fp1_dir.join("lib-pkg_a.json");
+        let fp1_bin = fp1_dir.join("lib-pkg_a");
+        fs::write(&fp1_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&fp1_bin, "1111111111111111").unwrap();
+        set_mtime(&fp1_json, t1);
+        let rlib1 = target.join("debug/deps/libpkg_a-1111111111111111.rlib");
+        fs::create_dir_all(rlib1.parent().unwrap()).unwrap();
+        fs::write(&rlib1, "rlib1").unwrap();
+
+        let fp2_dir = target.join("debug/build/pkg_a/2222222222222222/fingerprint");
+        fs::create_dir_all(&fp2_dir).unwrap();
+        let fp2_json = fp2_dir.join("lib-pkg_a.json");
+        let fp2_bin = fp2_dir.join("lib-pkg_a");
+        fs::write(&fp2_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&fp2_bin, "2222222222222222").unwrap();
+        set_mtime(&fp2_json, t2);
+        let rlib2 = target.join("debug/deps/libpkg_a-2222222222222222.rlib");
+        fs::write(&rlib2, "rlib2").unwrap();
+
+        let fp3_dir = target.join("debug/build/pkg_a/3333333333333333/fingerprint");
+        fs::create_dir_all(&fp3_dir).unwrap();
+        let fp3_json = fp3_dir.join("lib-pkg_a.json");
+        let fp3_bin = fp3_dir.join("lib-pkg_a");
+        fs::write(&fp3_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&fp3_bin, "3333333333333333").unwrap();
+        set_mtime(&fp3_json, t3);
+        let rlib3 = target.join("debug/deps/libpkg_a-3333333333333333.rlib");
+        fs::write(&rlib3, "rlib3").unwrap();
+
+        let fp4_dir = target.join("debug/build/pkg_a/4444444444444444/fingerprint");
+        fs::create_dir_all(&fp4_dir).unwrap();
+        let fp4_json = fp4_dir.join("bin-pkg_a.json");
+        let fp4_bin = fp4_dir.join("bin-pkg_a");
+        fs::write(&fp4_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&fp4_bin, "4444444444444444").unwrap();
+        set_mtime(&fp4_json, t1);
+        let bin4 = target.join("debug/pkg_a-4444444444444444");
+        fs::write(&bin4, "bin4").unwrap();
+
+        let src_file = root.join("src/lib.rs");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "pub fn a() {}\n").unwrap();
+        let manifest = root.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = 'pkg_a'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+
+        for (hash, rlib) in [
+            ("1111111111111111", &rlib1),
+            ("2222222222222222", &rlib2),
+            ("3333333333333333", &rlib3),
+        ] {
+            let d_file = target.join(format!("debug/deps/libpkg_a-{hash}.d"));
+            fs::write(
+                &d_file,
+                format!("{}: {}\n", rlib.display(), src_file.display()),
+            )
+            .unwrap();
+            files.insert(d_file.strip_prefix(root).unwrap().to_path_buf());
+        }
+        let d4_file = target.join("debug/deps/bin_pkg_a-4444444444444444.d");
+        fs::write(
+            &d4_file,
+            format!("{}: {}\n", bin4.display(), src_file.display()),
+        )
+        .unwrap();
+        files.insert(d4_file.strip_prefix(root).unwrap().to_path_buf());
+
+        for path in [
+            &fp1_json, &fp1_bin, &rlib1, &fp2_json, &fp2_bin, &rlib2, &fp3_json, &fp3_bin, &rlib3,
+            &fp4_json, &fp4_bin, &bin4,
+        ] {
+            files.insert(path.strip_prefix(root).unwrap().to_path_buf());
+        }
+
+        let paths = vec![PathBuf::from("target")];
+        let manifests = vec![manifest];
+
+        let _locks = select(root, &mut files, &paths, &manifests).unwrap();
+
+        // h1 (oldest generation) and its rlib1 should be excluded!
+        assert!(!files.contains(fp1_json.strip_prefix(root).unwrap()));
+        assert!(!files.contains(rlib1.strip_prefix(root).unwrap()));
+
+        // h2 and h3 (newest 2 generations) must be retained!
+        assert!(files.contains(fp2_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(rlib2.strip_prefix(root).unwrap()));
+        assert!(files.contains(fp3_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(rlib3.strip_prefix(root).unwrap()));
+
+        // h4 (bin target) must be retained even though its mtime was old!
+        assert!(files.contains(fp4_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(bin4.strip_prefix(root).unwrap()));
+    }
+
+    #[test]
+    fn select_preserves_dependency_generation_needed_by_downstream() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("target");
+
+        let mut files = BTreeSet::new();
+
+        let now = SystemTime::now();
+        let t1 = now - Duration::from_secs(300);
+        let t2 = now - Duration::from_secs(200);
+        let t3 = now - Duration::from_secs(100);
+
+        let src_dep = root.join("dep/src/lib.rs");
+        fs::create_dir_all(src_dep.parent().unwrap()).unwrap();
+        fs::write(&src_dep, "pub fn dep() {}\n").unwrap();
+        let manifest_dep = root.join("dep/Cargo.toml");
+        fs::write(
+            &manifest_dep,
+            "[package]\nname = 'dep'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+
+        let d1_dir = target.join("debug/build/dep/aaaaaaaaaaaaaaaa/fingerprint");
+        fs::create_dir_all(&d1_dir).unwrap();
+        let d1_json = d1_dir.join("lib-dep.json");
+        let d1_bin = d1_dir.join("lib-dep");
+        fs::write(&d1_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&d1_bin, "1111111111111111").unwrap();
+        let val1 = fingerprint_value("1111111111111111").unwrap();
+        set_mtime(&d1_json, t1);
+
+        let d2_dir = target.join("debug/build/dep/bbbbbbbbbbbbbbbb/fingerprint");
+        fs::create_dir_all(&d2_dir).unwrap();
+        let d2_json = d2_dir.join("lib-dep.json");
+        let d2_bin = d2_dir.join("lib-dep");
+        fs::write(&d2_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&d2_bin, "2222222222222222").unwrap();
+        set_mtime(&d2_json, t2);
+
+        let d3_dir = target.join("debug/build/dep/cccccccccccccccc/fingerprint");
+        fs::create_dir_all(&d3_dir).unwrap();
+        let d3_json = d3_dir.join("lib-dep.json");
+        let d3_bin = d3_dir.join("lib-dep");
+        fs::write(&d3_json, r#"{"deps":[],"features":""}"#).unwrap();
+        fs::write(&d3_bin, "3333333333333333").unwrap();
+        set_mtime(&d3_json, t3);
+
+        let src_app = root.join("app/src/main.rs");
+        fs::create_dir_all(src_app.parent().unwrap()).unwrap();
+        fs::write(&src_app, "fn main() {}\n").unwrap();
+        let manifest_app = root.join("app/Cargo.toml");
+        fs::write(
+            &manifest_app,
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+
+        let app_dir = target.join("debug/build/app/dddddddddddddddd/fingerprint");
+        fs::create_dir_all(&app_dir).unwrap();
+        let app_json = app_dir.join("bin-app.json");
+        let app_bin = app_dir.join("bin-app");
+        let deps_json =
+            serde_json::to_string(&vec![(0_u64, "dep".to_string(), false, val1)]).unwrap();
+        fs::write(
+            &app_json,
+            format!(r#"{{"deps":{},"features":""}}"#, deps_json),
+        )
+        .unwrap();
+        fs::write(&app_bin, "4444444444444444").unwrap();
+        set_mtime(&app_json, t3);
+
+        fs::create_dir_all(target.join("debug/deps")).unwrap();
+        for (p, hash, src) in [
+            ("dep", "aaaaaaaaaaaaaaaa", &src_dep),
+            ("dep", "bbbbbbbbbbbbbbbb", &src_dep),
+            ("dep", "cccccccccccccccc", &src_dep),
+            ("app", "dddddddddddddddd", &src_app),
+        ] {
+            let d_file = target.join(format!("debug/deps/{p}-{hash}.d"));
+            fs::write(&d_file, format!("output: {}\n", src.display())).unwrap();
+            files.insert(d_file.strip_prefix(root).unwrap().to_path_buf());
+        }
+
+        for path in [
+            &d1_json, &d1_bin, &d2_json, &d2_bin, &d3_json, &d3_bin, &app_json, &app_bin,
+        ] {
+            files.insert(path.strip_prefix(root).unwrap().to_path_buf());
+        }
+
+        let paths = vec![PathBuf::from("target")];
+        let manifests = vec![manifest_dep, manifest_app];
+
+        let _locks = select(root, &mut files, &paths, &manifests).unwrap();
+
+        // Even though d1 is older than d2 and d3 (total 3 generations of dep),
+        // d1 is required by app's dependency on val1, so d1 must NOT be evicted!
+        assert!(files.contains(d1_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(d2_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(d3_json.strip_prefix(root).unwrap()));
+        assert!(files.contains(app_json.strip_prefix(root).unwrap()));
+    }
 }

@@ -1267,3 +1267,136 @@ fn plain_cargo_snapshots_prune_removed_targets_and_keep_live_outputs_warm() {
     assert!(!live.is_empty());
     assert!(live.iter().all(|artifact| artifact["fresh"] == true));
 }
+
+#[test]
+fn compiler_snapshot_prunes_superseded_unit_hashes_across_dependency_updates() {
+    let temporary = tempfile::Builder::new()
+        .prefix("flux prune generations ")
+        .tempdir()
+        .unwrap();
+    let root = temporary.path().join("project");
+    let target = root.join("target");
+    let home = root.join("cargo-home");
+    fs::create_dir_all(root.join("dep/src")).unwrap();
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    fs::create_dir_all(root.join("app/tests")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['dep', 'app']\nresolver='2'\n",
+    )
+    .unwrap();
+    fs::write(root.join("flux.toml"), "").unwrap();
+    fs::write(
+        root.join("app/src/lib.rs"),
+        "pub fn app() -> u32 { dep::val() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/tests/test_main.rs"),
+        "#[test] fn test_sample() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ndep={path='../dep'}\n",
+    )
+    .unwrap();
+
+    let mut app_lib_hashes = Vec::new();
+
+    for version in 1..=3 {
+        fs::write(
+            root.join("dep/Cargo.toml"),
+            format!("[package]\nname='dep'\nversion='0.1.{version}'\nedition='2024'\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("dep/src/lib.rs"),
+            format!("pub fn val() -> u32 {{ {version} }}\n"),
+        )
+        .unwrap();
+
+        cargo(&root, &home, &["check", "--message-format=json"]);
+        cargo(&root, &home, &["test", "--no-run", "--message-format=json"]);
+        let build_out = cargo(&root, &home, &["build", "--message-format=json"]);
+
+        let arts = artifacts(&build_out);
+        let lib_art = arts
+            .iter()
+            .find(|a| a["target"]["name"] == "app" && a["target"]["kind"][0] == "lib")
+            .unwrap();
+
+        let mut found_hash = None;
+        for file in lib_art["filenames"].as_array().unwrap() {
+            let filename = Path::new(file.as_str().unwrap())
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            if let Some(hash) = filename
+                .strip_prefix("libapp-")
+                .and_then(|s| s.split('.').next())
+                && hash.len() == 16
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                found_hash = Some(hash.to_string());
+                break;
+            }
+        }
+        let h = found_hash.expect("must find 16-hex hash for app lib artifact");
+        app_lib_hashes.push(h);
+    }
+
+    assert_eq!(app_lib_hashes.len(), 3);
+    assert_ne!(app_lib_hashes[0], app_lib_hashes[1]);
+    assert_ne!(app_lib_hashes[1], app_lib_hashes[2]);
+    assert_ne!(app_lib_hashes[0], app_lib_hashes[2]);
+
+    success(&mut flux(
+        &root,
+        &[
+            "storage", "save", "--plugin", "cargo", "--key", "edits", "--path", "target",
+        ],
+    ));
+
+    fs::remove_dir_all(&target).unwrap();
+    success(&mut flux(
+        &root,
+        &["storage", "restore", "--key", "edits", "--path", "target"],
+    ));
+
+    let rlib_gen1 = target.join(format!("debug/deps/libapp-{}.rlib", app_lib_hashes[0]));
+    let rmeta_gen1 = target.join(format!("debug/deps/libapp-{}.rmeta", app_lib_hashes[0]));
+    assert!(
+        !rlib_gen1.exists(),
+        "oldest generation rlib survived: {:?}",
+        rlib_gen1
+    );
+    assert!(
+        !rmeta_gen1.exists(),
+        "oldest generation rmeta survived: {:?}",
+        rmeta_gen1
+    );
+
+    let rlib_gen3 = target.join(format!("debug/deps/libapp-{}.rlib", app_lib_hashes[2]));
+    assert!(
+        rlib_gen3.exists(),
+        "latest build generation missing: {:?}",
+        rlib_gen3
+    );
+
+    let warm_build = cargo(&root, &home, &["build", "--message-format=json"]);
+    let warm_arts = artifacts(&warm_build);
+    assert!(!warm_arts.is_empty());
+    assert!(warm_arts.iter().all(|a| a["fresh"] == true));
+
+    let warm_check = cargo(&root, &home, &["check", "--message-format=json"]);
+    let warm_check_arts = artifacts(&warm_check);
+    assert!(!warm_check_arts.is_empty());
+    assert!(warm_check_arts.iter().all(|a| a["fresh"] == true));
+
+    let warm_test = cargo(&root, &home, &["test", "--no-run", "--message-format=json"]);
+    let warm_test_arts = artifacts(&warm_test);
+    assert!(!warm_test_arts.is_empty());
+    assert!(warm_test_arts.iter().all(|a| a["fresh"] == true));
+}
