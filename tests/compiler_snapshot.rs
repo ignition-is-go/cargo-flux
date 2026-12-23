@@ -1302,7 +1302,7 @@ fn compiler_snapshot_prunes_superseded_unit_hashes_across_dependency_updates() {
     )
     .unwrap();
 
-    let mut app_lib_hashes = Vec::new();
+    let mut app_lib_artifacts: Vec<Vec<std::path::PathBuf>> = Vec::new();
 
     for version in 1..=3 {
         fs::write(
@@ -1326,31 +1326,34 @@ fn compiler_snapshot_prunes_superseded_unit_hashes_across_dependency_updates() {
             .find(|a| a["target"]["name"] == "app" && a["target"]["kind"][0] == "lib")
             .unwrap();
 
-        let mut found_hash = None;
-        for file in lib_art["filenames"].as_array().unwrap() {
-            let filename = Path::new(file.as_str().unwrap())
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap();
-            if let Some(hash) = filename
-                .strip_prefix("libapp-")
-                .and_then(|s| s.split('.').next())
-                && hash.len() == 16
-                && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                found_hash = Some(hash.to_string());
-                break;
-            }
-        }
-        let h = found_hash.expect("must find 16-hex hash for app lib artifact");
-        app_lib_hashes.push(h);
+        let paths: Vec<std::path::PathBuf> = lib_art["filenames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| std::path::PathBuf::from(file.as_str().unwrap()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("libapp-"))
+                    .and_then(|rest| rest.split('.').next())
+                    .is_some_and(|hash| {
+                        hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            })
+            .collect();
+        assert!(!paths.is_empty(), "expected hashed lib artifact paths");
+        assert!(
+            paths.iter().all(|path| path.exists()),
+            "expected built artifact paths to exist before save: {paths:?}"
+        );
+        app_lib_artifacts.push(paths);
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    assert_eq!(app_lib_hashes.len(), 3);
-    assert_ne!(app_lib_hashes[0], app_lib_hashes[1]);
-    assert_ne!(app_lib_hashes[1], app_lib_hashes[2]);
-    assert_ne!(app_lib_hashes[0], app_lib_hashes[2]);
+    assert_eq!(app_lib_artifacts.len(), 3);
+    assert_ne!(app_lib_artifacts[0], app_lib_artifacts[1]);
+    assert_ne!(app_lib_artifacts[1], app_lib_artifacts[2]);
+    assert_ne!(app_lib_artifacts[0], app_lib_artifacts[2]);
 
     success(&mut flux(
         &root,
@@ -1365,25 +1368,15 @@ fn compiler_snapshot_prunes_superseded_unit_hashes_across_dependency_updates() {
         &["storage", "restore", "--key", "edits", "--path", "target"],
     ));
 
-    let rlib_gen1 = target.join(format!("debug/deps/libapp-{}.rlib", app_lib_hashes[0]));
-    let rmeta_gen1 = target.join(format!("debug/deps/libapp-{}.rmeta", app_lib_hashes[0]));
-    assert!(
-        !rlib_gen1.exists(),
-        "oldest generation rlib survived: {:?}",
-        rlib_gen1
-    );
-    assert!(
-        !rmeta_gen1.exists(),
-        "oldest generation rmeta survived: {:?}",
-        rmeta_gen1
-    );
-
-    let rlib_gen3 = target.join(format!("debug/deps/libapp-{}.rlib", app_lib_hashes[2]));
-    assert!(
-        rlib_gen3.exists(),
-        "latest build generation missing: {:?}",
-        rlib_gen3
-    );
+    for stale in &app_lib_artifacts[0] {
+        assert!(
+            !stale.exists(),
+            "oldest generation artifact survived: {stale:?}"
+        );
+    }
+    for fresh in &app_lib_artifacts[2] {
+        assert!(fresh.exists(), "latest build generation missing: {fresh:?}");
+    }
 
     let warm_build = cargo(&root, &home, &["build", "--message-format=json"]);
     let warm_arts = artifacts(&warm_build);
