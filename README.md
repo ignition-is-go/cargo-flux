@@ -422,6 +422,11 @@ prefix = "flux"
 timeout_seconds = 120
 ```
 
+The default S3 operation deadline is 120 seconds. Set `timeout_seconds = 0`
+to disable it for task caches, snapshots and artifacts. A stalled transfer can
+then wait until cancelled. Connection attempts, retries and multipart cleanup
+remain bounded.
+
 Provide `CARGO_FLUX_S3_ACCESS_KEY_ID` and `CARGO_FLUX_S3_SECRET_ACCESS_KEY` through
 the environment. Optional settings are `CARGO_FLUX_S3_SESSION_TOKEN` and
 `CARGO_FLUX_S3_REGION` (default `us-east-1`). For a shared local filesystem instead:

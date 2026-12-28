@@ -8,6 +8,16 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn large_snapshot_blobs_download_as_concurrent_ranges() {
+    restore_ranges(30, Duration::ZERO);
+}
+
+#[test]
+fn zero_timeout_allows_slow_snapshot_transfers() {
+    // Earlier versions clamped zero to one second.
+    restore_ranges(0, Duration::from_millis(1250));
+}
+
+fn restore_ranges(timeout: u64, delay: Duration) {
     let source = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("flux.toml"), "").unwrap();
     std::fs::create_dir(source.path().join("dist")).unwrap();
@@ -91,6 +101,9 @@ fn large_snapshot_blobs_download_as_concurrent_ranges() {
                             count = changed.wait_timeout(count, remaining).unwrap().0;
                         }
                         drop(count);
+                        if start == 0 {
+                            std::thread::sleep(delay);
+                        }
                         write!(connection, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{length}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n", end-start+1).unwrap();
                         let mut input = std::fs::File::open(objects.join(&name)).unwrap(); input.seek(SeekFrom::Start(start)).unwrap();
                         std::io::copy(&mut input.take(end-start+1), &mut connection).unwrap();
@@ -110,7 +123,7 @@ fn large_snapshot_blobs_download_as_concurrent_ranges() {
     let destination = tempfile::tempdir().unwrap();
     std::fs::write(
         destination.path().join("flux.toml"),
-        format!("[cache.s3]\nendpoint={endpoint:?}\nbucket='fixture'\ntimeout_seconds=30\n"),
+        format!("[cache.s3]\nendpoint={endpoint:?}\nbucket='fixture'\ntimeout_seconds={timeout}\n"),
     )
     .unwrap();
     let restored = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-flux"))
