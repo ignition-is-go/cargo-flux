@@ -483,6 +483,148 @@ pub fn restore(
     Ok(None)
 }
 
+pub fn restore_into(
+    root: &Path,
+    store: &Store,
+    keys: &[String],
+    paths: &[PathBuf],
+    required: bool,
+    destination: &Path,
+    reserve: u64,
+) -> Result<Option<String>> {
+    if destination == Path::new(".") {
+        return restore(root, store, keys, paths, required, reserve);
+    }
+    relative(destination)?;
+    let output = root.join(destination);
+    // Check existing ancestors before creating or canonicalizing any directory.
+    let mut ancestor = output.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().context("restore destination parent")?;
+    }
+    ensure!(
+        ancestor.canonicalize()?.starts_with(root),
+        "restore destination leaves workspace"
+    );
+    fs::create_dir_all(&output)?;
+    let output = output.canonicalize()?;
+    ensure!(
+        output.starts_with(root),
+        "restore destination leaves workspace"
+    );
+    let store = Store {
+        directory: Some(
+            root.join(
+                store
+                    .directory
+                    .as_deref()
+                    .unwrap_or(Path::new(".flux/cache")),
+            ),
+        ),
+        s3: store.s3.clone(),
+    };
+    restore(&output, &store, keys, paths, required, reserve)
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceState {
+    digest: String,
+    seconds: u64,
+    nanos: u32,
+}
+
+pub fn sources(root: &Path, target: &Path, restore: bool, include: &[PathBuf]) -> Result<()> {
+    relative(target)?;
+    let state_file = root.join(target).join(".flux-sources-v1.json");
+    let mut ancestor = root.join(target);
+    while !ancestor.exists() {
+        ancestor = ancestor
+            .parent()
+            .context("source snapshot parent")?
+            .to_owned();
+    }
+    ensure!(
+        ancestor.canonicalize()?.starts_with(root),
+        "source snapshot leaves workspace"
+    );
+    ensure!(
+        !state_file
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink()),
+        "source snapshot must not be a symlink"
+    );
+    if restore {
+        if !state_file.is_file() {
+            println!("no cached source timestamps");
+            return Ok(());
+        }
+        let state: BTreeMap<PathBuf, SourceState> = serde_json::from_slice(&fs::read(state_file)?)?;
+        let mut unchanged = 0;
+        let mut changed = 0;
+        for (path, saved) in state {
+            relative(&path)?;
+            let absolute = root.join(&path);
+            if !absolute.is_file() || absolute.symlink_metadata()?.file_type().is_symlink() {
+                continue;
+            }
+            ensure!(
+                absolute.canonicalize()?.starts_with(root),
+                "cached source leaves workspace"
+            );
+            let modified = if digest(&absolute)? == saved.digest {
+                unchanged += 1;
+                std::time::UNIX_EPOCH + std::time::Duration::new(saved.seconds, saved.nanos)
+            } else {
+                changed += 1;
+                std::time::SystemTime::now()
+            };
+            set_modified(&absolute, modified)?;
+        }
+        println!("source timestamps: {unchanged} unchanged, {changed} changed");
+    } else {
+        let listed = std::process::Command::new("git")
+            .args(["ls-files", "-z"])
+            .current_dir(root)
+            .output()?;
+        ensure!(listed.status.success(), "could not list source files");
+        let listed = String::from_utf8(listed.stdout)?;
+        let mut paths = listed
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect::<BTreeSet<_>>();
+        paths.extend(include.iter().cloned());
+        let mut state = BTreeMap::new();
+        for path in paths {
+            relative(&path)?;
+            let absolute = root.join(&path);
+            if !absolute.is_file() || absolute.symlink_metadata()?.file_type().is_symlink() {
+                continue;
+            }
+            ensure!(
+                absolute.canonicalize()?.starts_with(root),
+                "source leaves workspace"
+            );
+            let modified = absolute
+                .metadata()?
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)?;
+            state.insert(
+                path,
+                SourceState {
+                    digest: digest(&absolute)?,
+                    seconds: modified.as_secs(),
+                    nanos: modified.subsec_nanos(),
+                },
+            );
+        }
+        fs::create_dir_all(state_file.parent().context("source snapshot parent")?)?;
+        fs::write(state_file, serde_json::to_vec(&state)?)?;
+        println!("recorded {} source timestamps", state.len());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,146 +824,4 @@ mod tests {
         assert!(stored < 1024 * 1024, "sparse holes were stored densely");
         Ok(())
     }
-}
-
-pub fn restore_into(
-    root: &Path,
-    store: &Store,
-    keys: &[String],
-    paths: &[PathBuf],
-    required: bool,
-    destination: &Path,
-    reserve: u64,
-) -> Result<Option<String>> {
-    if destination == Path::new(".") {
-        return restore(root, store, keys, paths, required, reserve);
-    }
-    relative(destination)?;
-    let output = root.join(destination);
-    // Check existing ancestors before creating or canonicalizing any directory.
-    let mut ancestor = output.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().context("restore destination parent")?;
-    }
-    ensure!(
-        ancestor.canonicalize()?.starts_with(root),
-        "restore destination leaves workspace"
-    );
-    fs::create_dir_all(&output)?;
-    let output = output.canonicalize()?;
-    ensure!(
-        output.starts_with(root),
-        "restore destination leaves workspace"
-    );
-    let store = Store {
-        directory: Some(
-            root.join(
-                store
-                    .directory
-                    .as_deref()
-                    .unwrap_or(Path::new(".flux/cache")),
-            ),
-        ),
-        s3: store.s3.clone(),
-    };
-    restore(&output, &store, keys, paths, required, reserve)
-}
-
-#[derive(Serialize, Deserialize)]
-struct SourceState {
-    digest: String,
-    seconds: u64,
-    nanos: u32,
-}
-
-pub fn sources(root: &Path, target: &Path, restore: bool, include: &[PathBuf]) -> Result<()> {
-    relative(target)?;
-    let state_file = root.join(target).join(".flux-sources-v1.json");
-    let mut ancestor = root.join(target);
-    while !ancestor.exists() {
-        ancestor = ancestor
-            .parent()
-            .context("source snapshot parent")?
-            .to_owned();
-    }
-    ensure!(
-        ancestor.canonicalize()?.starts_with(root),
-        "source snapshot leaves workspace"
-    );
-    ensure!(
-        !state_file
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink()),
-        "source snapshot must not be a symlink"
-    );
-    if restore {
-        if !state_file.is_file() {
-            println!("no cached source timestamps");
-            return Ok(());
-        }
-        let state: BTreeMap<PathBuf, SourceState> = serde_json::from_slice(&fs::read(state_file)?)?;
-        let mut unchanged = 0;
-        let mut changed = 0;
-        for (path, saved) in state {
-            relative(&path)?;
-            let absolute = root.join(&path);
-            if !absolute.is_file() || absolute.symlink_metadata()?.file_type().is_symlink() {
-                continue;
-            }
-            ensure!(
-                absolute.canonicalize()?.starts_with(root),
-                "cached source leaves workspace"
-            );
-            let modified = if digest(&absolute)? == saved.digest {
-                unchanged += 1;
-                std::time::UNIX_EPOCH + std::time::Duration::new(saved.seconds, saved.nanos)
-            } else {
-                changed += 1;
-                std::time::SystemTime::now()
-            };
-            set_modified(&absolute, modified)?;
-        }
-        println!("source timestamps: {unchanged} unchanged, {changed} changed");
-    } else {
-        let listed = std::process::Command::new("git")
-            .args(["ls-files", "-z"])
-            .current_dir(root)
-            .output()?;
-        ensure!(listed.status.success(), "could not list source files");
-        let listed = String::from_utf8(listed.stdout)?;
-        let mut paths = listed
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect::<BTreeSet<_>>();
-        paths.extend(include.iter().cloned());
-        let mut state = BTreeMap::new();
-        for path in paths {
-            relative(&path)?;
-            let absolute = root.join(&path);
-            if !absolute.is_file() || absolute.symlink_metadata()?.file_type().is_symlink() {
-                continue;
-            }
-            ensure!(
-                absolute.canonicalize()?.starts_with(root),
-                "source leaves workspace"
-            );
-            let modified = absolute
-                .metadata()?
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)?;
-            state.insert(
-                path,
-                SourceState {
-                    digest: digest(&absolute)?,
-                    seconds: modified.as_secs(),
-                    nanos: modified.subsec_nanos(),
-                },
-            );
-        }
-        fs::create_dir_all(state_file.parent().context("source snapshot parent")?)?;
-        fs::write(state_file, serde_json::to_vec(&state)?)?;
-        println!("recorded {} source timestamps", state.len());
-    }
-    Ok(())
 }
