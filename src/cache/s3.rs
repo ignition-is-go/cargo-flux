@@ -42,6 +42,20 @@ pub(crate) fn storage_error(operation: &str, error: impl std::fmt::Display) -> a
     )
 }
 
+pub(crate) fn deadline_after(duration: Duration) -> Option<tokio::time::Instant> {
+    (!duration.is_zero()).then(|| tokio::time::Instant::now() + duration)
+}
+
+pub(crate) async fn within<F: Future>(
+    deadline: Option<tokio::time::Instant>,
+    work: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, work).await,
+        None => Ok(work.await),
+    }
+}
+
 /// Build a client from explicit Flux credentials, with the request deadline.
 pub(crate) fn client(config: &S3) -> Result<(object_store::aws::AmazonS3, Duration)> {
     let bucket = configured_value(&config.bucket, &config.bucket_env, "bucket")?
@@ -58,7 +72,13 @@ pub(crate) fn client(config: &S3) -> Result<(object_store::aws::AmazonS3, Durati
             "cache endpoint must not contain credentials or query parameters"
         );
     }
-    let duration = Duration::from_secs(config.timeout_seconds.max(1));
+    let duration = Duration::from_secs(config.timeout_seconds);
+    // Keep connection attempts and retries bounded even without a transfer deadline.
+    let retry_budget = if duration.is_zero() {
+        Duration::from_secs(super::default_timeout())
+    } else {
+        duration
+    };
     let region = std::env::var("CARGO_FLUX_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
     ensure!(!region.is_empty(), "CARGO_FLUX_S3_REGION is empty");
     let mut builder = AmazonS3Builder::new()
@@ -70,11 +90,11 @@ pub(crate) fn client(config: &S3) -> Result<(object_store::aws::AmazonS3, Durati
         .with_client_options(
             ClientOptions::new()
                 .with_timeout_disabled()
-                .with_connect_timeout(duration.min(Duration::from_secs(5))),
+                .with_connect_timeout(retry_budget.min(Duration::from_secs(5))),
         )
         .with_retry(RetryConfig {
             max_retries: 2,
-            retry_timeout: duration,
+            retry_timeout: retry_budget,
             ..Default::default()
         });
     if let Some(endpoint) = endpoint {
@@ -106,7 +126,7 @@ pub(crate) fn transfer(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let deadline = tokio::time::Instant::now() + duration;
+        let deadline = deadline_after(duration);
         let expired = || {
             anyhow!(
                 "S3 cache {operation} exceeded {} seconds",
@@ -114,7 +134,7 @@ pub(crate) fn transfer(
             )
         };
         if operation == "download" {
-            return tokio::time::timeout_at(deadline, async {
+            return within(deadline, async {
                 let metadata = match store.head(&location).await {
                     Ok(result) => result,
                     Err(object_store::Error::NotFound { .. }) => return Ok(false),
@@ -204,22 +224,22 @@ pub(crate) async fn upload_file(
     store: &dyn ObjectStore,
     location: &ObjectPath,
     file: &Path,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     let operation = "upload";
     let length = std::fs::metadata(file)?.len();
     if length <= PART_SIZE {
-        let bytes = tokio::time::timeout_at(deadline, tokio::fs::read(file)).await??;
-        tokio::time::timeout_at(deadline, store.put(location, bytes.into()))
+        let bytes = within(deadline, tokio::fs::read(file)).await??;
+        within(deadline, store.put(location, bytes.into()))
             .await?
             .map_err(|error| storage_error(operation, error))?;
         return Ok(());
     }
     // Fixed-size parts bound memory and work with MinIO and other S3 stores.
-    let mut upload = tokio::time::timeout_at(deadline, store.put_multipart(location))
+    let mut upload = within(deadline, store.put_multipart(location))
         .await?
         .map_err(|error| storage_error(operation, error))?;
-    let result = tokio::time::timeout_at(deadline, async {
+    let result = within(deadline, async {
         let mut input = tokio::fs::File::open(file).await?;
         input.set_max_buf_size(PART_SIZE as usize);
         let mut remaining = length;

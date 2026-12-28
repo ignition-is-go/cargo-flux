@@ -71,7 +71,7 @@ impl Remote {
 
     fn run<T>(&self, operation: &str, work: impl Future<Output = Result<T>>) -> Result<T> {
         self.runtime.block_on(async {
-            tokio::time::timeout(self.timeout, work)
+            s3::within(s3::deadline_after(self.timeout), work)
                 .await
                 .map_err(|_| anyhow::anyhow!("storage {operation} exceeded {:?}", self.timeout))?
         })
@@ -110,7 +110,7 @@ impl Remote {
             .iter()
             .map(|(name, file)| Ok((self.location(name)?, file)))
             .collect::<Result<Vec<_>>>()?;
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = s3::deadline_after(self.timeout);
         self.run("upload", async {
             futures_util::stream::iter(files.iter().map(|(location, file)| {
                 s3::upload_file(self.store.as_ref(), location, file, deadline)
